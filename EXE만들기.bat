@@ -36,6 +36,15 @@ if not exist "파일명일괄변경_윈도우용.pyw" (
     exit /b 1
 )
 
+if not exist "FileForge.spec" (
+    echo [중단] 빌드 설정 파일 FileForge.spec 을 찾을 수 없습니다.
+    echo.
+    echo   저장소를 받은 폴더 그대로에서 이 파일을 실행해 주세요.
+    echo.
+    pause
+    exit /b 1
+)
+
 REM ---------- 3. 부품 설치 ----------
 echo  [1/2] 필요한 부품을 설치합니다...
 echo.
@@ -95,20 +104,14 @@ echo.
 REM ---------- 5. EXE 빌드 ----------
 echo  [2/2] EXE를 만듭니다. 3~10분 정도 걸립니다. 창을 닫지 마세요.
 echo.
-if exist "FileForge.ico" (set ICONOPT=--icon FileForge.ico) else (set ICONOPT=)
-python -m PyInstaller --onefile --noconsole --name FileForge %ICONOPT% ^
-  --hidden-import pypdf --collect-all pypdf ^
-  --hidden-import fitz --hidden-import pymupdf --collect-all pymupdf ^
-  --hidden-import pillow_heif --collect-all pillow_heif ^
-  --hidden-import PIL --hidden-import PIL.Image --collect-all PIL ^
-  --hidden-import win32com --hidden-import win32com.client ^
-  --hidden-import pythoncom --hidden-import pywintypes --collect-all win32com ^
-  --hidden-import openpyxl --collect-all openpyxl ^
-  파일명일괄변경_윈도우용.pyw
+REM  무엇을 어떻게 담을지는 FileForge.spec 에 있다 (자동 빌드와 같은 설정)
+python -m PyInstaller FileForge.spec --noconfirm
+set BUILDERR=%errorlevel%
+if not exist "dist\FileForge.exe" set BUILDERR=1
 
 echo.
 echo ============================================================
-if exist "dist\FileForge.exe" (
+if "%BUILDERR%"=="0" (
     echo  [완료] EXE가 만들어졌습니다.
     echo.
     echo    위치: %CD%\dist\FileForge.exe
@@ -122,7 +125,8 @@ if exist "dist\FileForge.exe" (
     choice /c YN /n /m "  지금 dist 폴더를 열어볼까요? Y=예 / N=아니오 : "
     if not errorlevel 2 explorer "%CD%\dist"
 ) else (
-    echo  [실패] EXE가 만들어지지 않았습니다.
+    echo  [실패] EXE가 만들어지지 않았습니다. dist 폴더에 있는 것은 예전 파일입니다.
+    echo         FileForge 가 켜져 있으면 끄고 다시 해 보세요.
     echo         위에 나온 영문 메시지를 그대로 담당자에게 알려주세요.
 )
 echo ============================================================

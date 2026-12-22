@@ -9,7 +9,6 @@ FileForge — 파일 자동화 도구 (Windows 에디션, Nike 디자인 시스�
 """
 
 import contextlib
-import http.client
 import importlib
 import io
 import json
@@ -18,13 +17,13 @@ import queue
 import re
 import shutil
 import socket
+import socketserver
 import subprocess
 import sys
 import tempfile
 import threading
 import time
 import uuid
-import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 HOST = "127.0.0.1"
@@ -105,7 +104,7 @@ def list_files(folder, exts, include="files"):
     # scandir 은 디렉터리를 한 번 훑으면서 종류·수정시각을 함께 돌려준다.
     # listdir + isdir + isfile + getmtime 은 항목마다 stat 을 3~4번 호출해서,
     # 파일이 많은 폴더나 네트워크 드라이브에서 눈에 띄게 느렸다.
-    items, all_names = [], []
+    items, all_names, dir_names = [], [], []
     with os.scandir(folder) as it:
         for entry in it:
             name = entry.name
@@ -117,6 +116,7 @@ def list_files(folder, exts, include="files"):
             except OSError:
                 continue
             if is_dir:
+                dir_names.append(name)
                 if not want_dirs:
                     continue
             else:
@@ -132,7 +132,7 @@ def list_files(folder, exts, include="files"):
             items.append({"name": name, "mtime": mtime, "isDir": is_dir})
     # 폴더를 먼저, 그 다음 파일 — 각각 사람이 보기 좋은 자연 정렬(숫자 순)
     items.sort(key=lambda f: (not f["isDir"], _natkey(f["name"])))
-    return items, all_names
+    return items, all_names, dir_names
 
 
 # 탐색기가 기본으로 감추는 숨김·시스템 폴더($RECYCLE.BIN 등)
@@ -396,8 +396,117 @@ def open_in_explorer(path):
 
 # ---------------- PDF · 변환 도구 ----------------
 
+# ---------- PDF·문서 부품을 필요할 때만 꺼내기 (빌드된 exe 전용) ----------
+# onefile exe 는 켤 때마다 담긴 것을 모두 임시폴더에 푼다. 그래서 이름만 바꾸려고 켜도
+# 75MB 짜리 PDF·이미지 부품이 풀리기를 기다려야 했다. 지금은 그 부품들을 exe 끝에
+# zip 으로 붙여 두고(FileForge.spec), 처음 필요할 때 한 번만 풀어 다음부터 그대로 쓴다.
+# exe 하나만 있으면 되고 인터넷도 필요 없는 것은 예전과 같다.
+_LIBS_LOCK = threading.Lock()
+_LIBS_MOUNTED = False
+
+
+def _libs_ready(dest, infos):
+    """풀어 둔 부품이 빠짐없이 있는지. 정리 프로그램이나 백신이 일부를 지웠을 수 있다."""
+    try:
+        return all(os.path.getsize(os.path.join(dest, i.filename)) == i.file_size for i in infos)
+    except OSError:
+        return False
+
+
+def _unpack_libs(zf, infos, base, tag):
+    """부품을 base/libs-<tag> 에 풀고 그 경로를 돌려준다. 이미 있으면 그대로 쓴다."""
+    dest = os.path.join(base, "libs-" + tag)
+    if _libs_ready(dest, infos):
+        return dest
+    os.makedirs(base, exist_ok=True)
+    # 푸는 도중에 꺼져도 반쪽짜리가 남지 않도록, 다른 이름으로 다 푼 뒤 제 이름을 붙인다
+    tmp = tempfile.mkdtemp(prefix="unpack-", dir=base)
+    try:
+        for i in infos:
+            zf.extract(i, tmp)
+        try:
+            if os.path.isdir(dest):
+                shutil.rmtree(dest)
+            for left in range(9, -1, -1):   # 백신이 새 파일을 훑는 동안은 잠깐 막힐 수 있다
+                try:
+                    os.rename(tmp, dest)
+                    break
+                except OSError:
+                    if not left or os.path.isdir(dest):
+                        raise
+                    time.sleep(0.3)
+        except OSError:
+            if not _libs_ready(dest, infos):
+                return tmp                  # 제 이름을 못 붙여도 이번 실행에는 쓸 수 있다
+        return dest
+    finally:
+        if os.path.isdir(dest) and os.path.isdir(tmp):
+            shutil.rmtree(tmp, ignore_errors=True)
+
+
+def _drop_old_libs(base, keep):
+    """이전 버전이 풀어 둔 부품을 지운다. 쓰는 중이면 이름 바꾸기가 실패하므로 건드리지 않는다."""
+    try:
+        names = os.listdir(base)
+    except OSError:
+        return
+    for name in names:
+        path = os.path.join(base, name)
+        if path == keep or not re.fullmatch(r"libs-[0-9a-f]{16}(\.old)?|unpack-\w+", name):
+            continue
+        try:
+            os.rename(path, path + ".old")
+        except OSError:
+            continue
+        shutil.rmtree(path + ".old", ignore_errors=True)
+
+
+def mount_libs():
+    """exe 에 붙어 있는 부품을 풀어 import 할 수 있게 한다. 소스로 실행 중이면 할 일이 없다."""
+    global _LIBS_MOUNTED
+    if _LIBS_MOUNTED or not getattr(sys, "frozen", False):
+        return
+    with _LIBS_LOCK:
+        if _LIBS_MOUNTED:
+            return
+        import zipfile
+        try:
+            zf = zipfile.ZipFile(sys.executable)
+        except (OSError, zipfile.BadZipFile):
+            _LIBS_MOUNTED = True            # 부품을 따로 떼지 않은 빌드
+            return
+        with zf:
+            infos = [i for i in zf.infolist() if not i.is_dir()]
+            tag = zf.comment.decode("ascii", "replace")
+            base = os.path.join(os.environ.get("LOCALAPPDATA") or tempfile.gettempdir(), "FileForge")
+            try:
+                dest = _unpack_libs(zf, infos, base, tag)
+            except OSError:                 # 사용자 폴더에 못 쓰는 PC 면 임시폴더에 푼다
+                base = os.path.join(tempfile.gettempdir(), "FileForge")
+                dest = _unpack_libs(zf, infos, base, tag)
+        for sub in ("", "win32", "pywin32_system32"):
+            path = os.path.join(dest, sub) if sub else dest
+            if os.path.isdir(path):
+                sys.path.append(path)
+                os.add_dll_directory(path)
+        importlib.invalidate_caches()
+        _LIBS_MOUNTED = True
+        _drop_old_libs(base, dest)
+
+
+def warm_up(names=()):
+    """부품을 미리 준비해 첫 실행을 기다리지 않게 한다. 실패해도 실제로 쓸 때 다시 시도한다."""
+    try:
+        mount_libs()
+        for name in names:
+            importlib.import_module(name)
+    except Exception:
+        pass
+
+
 def ensure_pkg(mod_name, pip_name=None):
     """필요한 라이브러리를 import; 없으면 pip로 자동 설치 후 재시도."""
+    mount_libs()
     try:
         return importlib.import_module(mod_name)
     except ImportError:
@@ -445,7 +554,7 @@ def _select_paths(folder, files, exts, order="asc"):
                 raise ValueError(f"파일을 찾을 수 없습니다: {n}")
             items.append((n, p))
     else:
-        listed, _ = list_files(folder, set(exts))
+        listed = list_files(folder, set(exts))[0]
         items = [(f["name"], os.path.join(folder, f["name"])) for f in listed]
     if order != "keep":
         items.sort(key=lambda it: _natkey(it[0]), reverse=(order == "desc"))
@@ -1327,8 +1436,14 @@ def _start_dir(start):
 
 
 def _show_folder_dialog(start=None):
-    """tkinter 폴더 선택 다이얼로그를 띄우고 선택 경로(문자열)를 돌려준다.
+    """폴더 선택 다이얼로그를 띄우고 선택 경로(문자열)를 돌려준다.
+    윈도우에서는 운영체제의 폴더 선택창을 직접 연다(예전에 Tk 를 거쳐 뜨던 것과 같은 창).
+    Tk 를 싣지 않으니 exe 가 켤 때마다 풀던 파일이 900개 넘게 줄었다.
     반드시 자신을 소유한 스레드(메인 스레드 권장)에서 호출할 것."""
+    if os.name == "nt":
+        picked = _show_multi_folder_dialog(start, multi=False)
+        return picked[0] if picked else ""
+
     global _TK_ROOT
     import tkinter as tk
     from tkinter import filedialog
@@ -1361,10 +1476,39 @@ def _com_call(ptr, index, restype, argtypes, *args):
     return fn(ptr, *args)
 
 
-def _show_multi_folder_dialog(start=None):
-    """폴더를 여러 개 고르는 대화상자. 취소하면 빈 목록을 돌려준다.
+def _dialog_owner():
+    """선택창이 브라우저 뒤에 숨지 않도록, 맨 앞에 두는 보이지 않는 주인 창을 만든다."""
+    import ctypes
+    from ctypes import wintypes
+    user32 = ctypes.WinDLL("user32")
+    user32.CreateWindowExW.restype = wintypes.HWND
+    user32.CreateWindowExW.argtypes = [wintypes.DWORD, wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.DWORD,
+                                       ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                                       wintypes.HWND, wintypes.HMENU, wintypes.HINSTANCE, wintypes.LPVOID]
+    user32.SetForegroundWindow.argtypes = [wintypes.HWND]
+    user32.DestroyWindow.argtypes = [wintypes.HWND]
+    x, y = user32.GetSystemMetrics(0) // 2, user32.GetSystemMetrics(1) // 2
+    hwnd = user32.CreateWindowExW(0x8 | 0x80, "STATIC", "FileForge",      # TOPMOST | TOOLWINDOW
+                                  0x80000000, x, y, 0, 0, None, None, None, None)      # WS_POPUP
+    if hwnd:
+        # 윈도우는 지금 쓰는 창(브라우저)이 아닌 프로그램이 앞으로 나오는 것을 막는다.
+        # 그 창의 입력에 잠깐 붙어서 허락받은 상태로 앞에 나온다.
+        kernel32 = ctypes.WinDLL("kernel32")
+        user32.GetForegroundWindow.restype = wintypes.HWND
+        user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, wintypes.LPVOID]
+        front, me = user32.GetForegroundWindow(), kernel32.GetCurrentThreadId()
+        other = user32.GetWindowThreadProcessId(front, None) if front else 0
+        joined = bool(other and other != me and user32.AttachThreadInput(other, me, True))
+        user32.SetForegroundWindow(hwnd)
+        if joined:
+            user32.AttachThreadInput(other, me, False)
+    return hwnd, user32
 
-    윈도우가 아니거나 대화상자를 못 여는 환경에서는 기존 단일 선택창으로 물러난다."""
+
+def _show_multi_folder_dialog(start=None, multi=True):
+    """폴더를 고르는 대화상자. 고른 경로 목록을, 취소하면 빈 목록을 돌려준다.
+
+    multi=False 면 하나만 고를 수 있다."""
     if os.name != "nt":
         one = _show_folder_dialog(start)
         return [one] if one else []
@@ -1398,10 +1542,13 @@ def _show_multi_folder_dialog(start=None):
         opts = c_uint()
         _com_call(dlg, 10, HR, [POINTER(c_uint)], byref(opts))            # GetOptions
         _com_call(dlg, 9, HR, [c_uint],                                   # SetOptions
-                  opts.value | _FOS_PICKFOLDERS | _FOS_FORCEFILESYSTEM | _FOS_ALLOWMULTISELECT)
+                  opts.value | _FOS_PICKFOLDERS | _FOS_FORCEFILESYSTEM
+                  | (_FOS_ALLOWMULTISELECT if multi else 0))
         _com_call(dlg, 17, HR, [c_wchar_p],                               # SetTitle
-                  "폴더를 여러 개 선택하세요 — 드래그하거나 Ctrl 을 누른 채 클릭")
-        _com_call(dlg, 18, HR, [c_wchar_p], "이 폴더들 선택")              # SetOkButtonLabel
+                  "폴더를 여러 개 선택하세요 — 드래그하거나 Ctrl 을 누른 채 클릭" if multi
+                  else "대상 폴더를 선택하세요")
+        if multi:
+            _com_call(dlg, 18, HR, [c_wchar_p], "이 폴더들 선택")          # SetOkButtonLabel
         where = _start_dir(start)
         if where:                                                         # 지금 작업 중인 폴더에서 연다
             try:
@@ -1415,12 +1562,16 @@ def _show_multi_folder_dialog(start=None):
                     _com_call(item, 2, c_ulong, [])                        # Release
             except OSError:
                 pass                                                      # 못 열면 기본 위치에서
+        owner, user32 = _dialog_owner()
         try:
-            _com_call(dlg, 3, HR, [c_void_p], None)                       # Show
+            _com_call(dlg, 3, HR, [c_void_p], owner)                      # Show
         except OSError as e:
             if (e.winerror or 0) & 0xFFFF == 1223:                        # 사용자가 취소함
                 return []
             raise
+        finally:
+            if owner:
+                user32.DestroyWindow(owner)
         arr = c_void_p()
         _com_call(dlg, 27, HR, [POINTER(c_void_p)], byref(arr))           # GetResults
         try:
@@ -1461,8 +1612,8 @@ def _dialog_dispatcher():
             continue
         try:
             resp.put(_show_multi_folder_dialog(start) if kind == "multi" else _show_folder_dialog(start))
-        except Exception:      # 다이얼로그 실패가 서버를 멈추게 하지는 않는다
-            resp.put([] if kind == "multi" else "")
+        except Exception as e:      # 다이얼로그 실패가 서버를 멈추게 하지는 않는다
+            resp.put(e)
 
 
 def _pick_folder_via_self(start=None):
@@ -1494,9 +1645,13 @@ def _ask_dialog(kind, on_timeout, start=None):
     resp = queue.Queue(1)
     _DIALOG_REQ.put((kind, resp, start))
     try:
-        return resp.get(timeout=600)
+        picked = resp.get(timeout=600)
     except queue.Empty:
         return on_timeout
+    if isinstance(picked, Exception):       # 예전에는 '취소'와 구별되지 않아 왜 안 되는지 알 수 없었다
+        raise RuntimeError("폴더 선택창을 열지 못했습니다. 위쪽 경로 칸에 폴더 주소를 붙여넣어 주세요. "
+                           f"({picked})")
+    return picked
 
 
 def pick_folders_native(start=None):
@@ -1621,812 +1776,758 @@ def pick_folder_native(start=None):
         return None
 
 
-# ---------------- HTML (Nike 디자인 시스템) ----------------
+# ---------------- HTML ----------------
 
 PAGE = r"""<!DOCTYPE html>
 <html lang="ko">
 <head>
 <meta charset="utf-8">
-<title>FILEFORGE</title>
+<title>FileForge</title>
+<link rel="icon" href="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAADAAAAAwCAMAAABg3Am1AAAAwFBMVEXbpdH43VjQWp22T6zg3NuvY+DQLInq15b/5jPVJHOpJmjPmaH4bGz///+uTmujOsLaY3PepnPeYaWlZOj/AP+sbue6iqbhZafgZaf3ZWf2Y2esb+h/f/9/f39/AH/TI3LhKXnJKo3eKnvQJo7JKYyqVarBX8CfPYP/AADoRm7iOXK3atPTZbHvVmnIKo39/f3YKHbDaMXkY5u0LqatM7EAAAC8LJvkWJH+3C/eMXXjZKTHW7WtbeHiSYX5ZGq0WclWT1k5AAAAQHRSTlP/+fr+/Pr79v75/vkIAfr/7PcLCwGx/WGxYbFhAgICDmJgsA2zA//+Af///v7+/v/+//7//wD+//7+/v/5//r/oXBROwAAAlFJREFUeNqVlueWokAQRosmSxhzGJ08G3QNyFoGVHz/t9pqobUBcfH7fW9VdXUfDoCInoetYedw+CNnec5UpN9rotcmGBBHiENd1+/y02nEeogvXBhhq5PHizwZUb9JBnijFuGHw//4c5Pmiwct7FTkyehjE2j+ynwU9RBaB70yH0ZhE4YP8GEY9aCjP8CHUR9u1l+W8BTI86e9nAIfQo6HbPZ5PitQfVjIATXPZwSa/WdW6P7K8yGcTvJ597KgmYri0FASv9mQkCrLvKCZW0th7Fp/wwP0sBMnI2iaBqa1tRzBb5Icj/Ckp8qJb18I3VrNV6iBygR6xsfjMTxR1CS0diE4qkoNaCCJ5jgXVjzCYJcOjsIH2rAzyjNOAisREhhjlw7Kljdg7EJPeGSBh62Y2BANpGnMOBqGMbkmLxhrli6JBjI1rRYEu91O5hPhb5L12lhPE4EPZJpmo+EEkiDOcOGFQFeWxFLqkiAOfeXnc2MqGiS8n+dJkPlEEPxW8e1Jjh9Dhk8EenMU4ut2vv5FSPm0g6Z1fZPmL9YXguDTMywWqq9YjaBYfzyDDH8VGiX8Wbjyczu9B8dq1IJbPBck/iIoSi2Y3OJJkPl5wPi3wjFL+RlkeDJqFN8kfneT54KMJzHrZfW5UOQZs0v5jJDyO3Z7P6lQ4LlSyscz+H6En8XP8PEIP4sH8PUQH7uAH9XnieMBwg/8NirXf0YX2q9fhlGRr7uuB/iKb5+GXam+iy7/OXlFfLcpd/dP5QdIPBew3ca39097d3f/Axe934j4D1/Kdk2zQjZ5AAAAAElFTkSuQmCC">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <style>
-/* ===== DESIGN-nike.md tokens ===== */
+/* 색은 '무엇이 바뀌는지'를 말할 때만 쓴다: 초록 = 바뀜, 빨강 = 문제. 나머지는 먹색과 회색이다. */
 :root{
-  --ink:#111111; --canvas:#ffffff; --cloud:#f5f5f5;
-  --charcoal:#39393b; --mute:#707072; --stone:#9e9ea0;
-  --hairline:#cacacb; --hairline-soft:#e5e5e5;
-  --sale:#d30005; --success:#007d48;
-  --font-display:"Futura","Avenir Next Condensed","Bebas Neue",Impact,"Arial Narrow",sans-serif;
-  --font-ui:"Helvetica Neue",Helvetica,"Segoe UI","Malgun Gothic",Arial,sans-serif;
+  --ink:#16181d; --charcoal:#3c414b; --mute:#666c79; --stone:#9a9fab;
+  --canvas:#ffffff; --cloud:#f5f6f8; --hover:#eceef2;
+  --hairline:#d5d8df; --hairline-soft:#e8eaee;
+  --sale:#c4261d; --sale-bg:#fdf0ee; --success:#08734f; --success-bg:#e8f5ef;
+  --font-ui:"Pretendard Variable",Pretendard,"Segoe UI","Malgun Gothic",sans-serif;
+  --r:8px;
 }
 *{box-sizing:border-box;margin:0;padding:0}
-body{font-family:var(--font-ui);color:var(--ink);background:var(--canvas);
-     font-size:16px;line-height:1.5}
-button{font-family:var(--font-ui);cursor:pointer;border:none;background:none;color:inherit}
-input{font-family:var(--font-ui);font-size:16px;color:var(--ink)}
+html,body{height:100%}
+body{font-family:var(--font-ui);color:var(--ink);background:var(--canvas);font-size:14px;line-height:1.5;
+  display:flex;flex-direction:column;overflow:hidden}
+button,input,select,textarea{font-family:inherit;font-size:14px;color:inherit}
+button{cursor:pointer;border:0;background:none}
+:focus-visible{outline:2px solid var(--ink);outline-offset:2px}
+b{font-weight:600}
+.ok{color:var(--success)} .warn{color:var(--sale)}
+.hint{font-size:12.5px;color:var(--mute);line-height:1.55}
+.hint b{color:var(--charcoal)}
+kbd{font:inherit;font-size:11.5px;padding:1px 6px;border-radius:4px;background:rgba(127,133,148,.22);margin-left:8px}
 
-/* ===== utility bar (36px, soft-cloud) ===== */
-.connlost{display:none;position:sticky;top:0;z-index:90;background:var(--sale);color:#fff;
-  padding:12px 48px;font-size:14px;line-height:1.5}
+.connlost{display:none;background:var(--sale);color:#fff;padding:10px 20px}
 .connlost.show{display:block}
-.utility{background:var(--cloud);height:36px;display:flex;align-items:center;
-  justify-content:flex-end;gap:24px;padding:0 48px;font-size:12px;font-weight:500}
 
-/* ===== primary nav (56px, canvas) ===== */
-nav{background:var(--canvas);min-height:56px;display:flex;align-items:center;
-  padding:4px 48px;gap:24px;position:sticky;top:0;z-index:20;flex-wrap:wrap;
-  box-shadow:inset 0 -1px 0 var(--hairline-soft)}
-.wordmark{font-family:var(--font-display);font-size:22px;font-weight:700;
-  text-transform:uppercase;letter-spacing:.5px;white-space:nowrap}
-.nav-tabs{display:flex;gap:24px;flex:1;justify-content:center}
-.nav-tab{font-size:16px;font-weight:500;padding:15px 2px;border-bottom:2px solid transparent;
-  white-space:nowrap}
-.nav-tab.active{border-bottom-color:var(--ink)}
-.search-pill{background:var(--cloud);border:2px solid transparent;border-radius:24px;
-  height:40px;padding:8px 16px;width:170px;min-width:120px;flex-shrink:1;
-  outline:none;transition:all .12s}
-.search-pill::placeholder{color:var(--mute)}
-.search-pill:focus{background:var(--canvas);border-color:var(--ink);
-  box-shadow:0 0 0 6px var(--cloud)}
+/* ===== 머리줄 ===== */
+.top{display:flex;align-items:center;gap:28px;height:52px;padding:0 20px;flex:none;
+  border-bottom:1px solid var(--hairline-soft)}
+.brand{display:flex;align-items:center;gap:9px;font-size:16px;font-weight:700;letter-spacing:-.01em}
+.brand img{width:24px;height:24px;display:block}
+.nav-tabs{display:flex;align-self:stretch;gap:4px}
+.nav-tab{padding:0 12px;color:var(--mute);font-weight:500;white-space:nowrap;position:relative}
+.nav-tab:hover{color:var(--ink)}
+.nav-tab.active{color:var(--ink);font-weight:600}
+.nav-tab.active::after{content:"";position:absolute;left:12px;right:12px;bottom:-1px;height:2px;background:var(--ink)}
+.nav-tab:focus-visible{outline-offset:-4px}
+.top-end{margin-left:auto;display:flex;align-items:center;gap:4px}
+.saved{font-size:12px;color:var(--mute);margin-right:8px;white-space:nowrap}
 
-/* ===== buttons: pill vocabulary only ===== */
-.btn{border-radius:9999px;font-weight:500;font-size:16px;
-  transition:transform .12s,opacity .12s;display:inline-flex;align-items:center;
-  justify-content:center;white-space:nowrap}
-.btn:active{transform:scale(.9);opacity:.6}  /* Nike tap-collapse */
-.btn-primary{background:var(--ink);color:var(--canvas);padding:0 32px;height:48px}
-.btn-secondary{background:var(--cloud);color:var(--ink);padding:0 32px;height:48px}
-.btn-on-image{background:var(--canvas);color:var(--ink);padding:0 24px;height:44px}
-.btn-sm{height:40px;padding:0 20px;font-size:14px}
-.btn:disabled{opacity:.35;cursor:default}
-.btn:disabled:active{transform:none}
+/* ===== 버튼 ===== */
+.btn{display:inline-flex;align-items:center;justify-content:center;height:36px;padding:0 14px;border-radius:var(--r);
+  font-weight:500;white-space:nowrap;transition:background .12s,border-color .12s}
+.btn-primary{background:var(--ink);color:#fff}
+.btn-primary:hover:not(:disabled){background:#2d313a}
+.btn-secondary{background:var(--canvas);border:1px solid var(--hairline)}
+.btn-secondary:hover:not(:disabled){background:var(--cloud)}
+.btn-sm{height:32px;padding:0 12px;font-size:13px}
+.btn-lg{height:42px;padding:0 20px;font-weight:600}
+.btn:disabled{opacity:.4;cursor:default}
+.link{font-size:13px;color:var(--mute);padding:6px 8px;border-radius:6px;white-space:nowrap}
+.link:hover{color:var(--ink);background:var(--hover)}
+.link:disabled{visibility:hidden}
 
-/* ===== campaign hero (ink tile, Futura burn-in) ===== */
-.hero{background:var(--ink);color:var(--canvas);padding:64px 48px;
-  transition:padding .25s}
-.hero h1{font-family:var(--font-display);font-weight:500;text-transform:uppercase;
-  font-size:clamp(48px,8vw,96px);line-height:.9}
-.hero .sub{color:var(--stone);font-size:16px;margin-top:18px;max-width:560px}
-.hero .cta-row{margin-top:30px;display:flex;gap:12px;align-items:center}
-.hero .path{color:var(--stone);font-size:14px;font-weight:500;word-break:break-all}
-body.loaded .hero{padding:30px 48px}
-body.loaded .hero h1{font-size:clamp(28px,3.4vw,44px)}
-body.loaded .hero .sub{display:none}
-body.loaded .hero .cta-row{margin-top:12px}
+/* ===== 폴더 줄 ===== */
+.folderbar{display:flex;align-items:center;gap:8px;padding:10px 20px;flex:none;
+  background:var(--cloud);border-bottom:1px solid var(--hairline-soft)}
+.pathbox{flex:1;min-width:120px;display:flex;align-items:center;background:var(--canvas);
+  border:1px solid var(--hairline);border-radius:var(--r);height:36px;padding-left:12px}
+.pathbox:focus-within{border-color:var(--ink);box-shadow:0 0 0 1px var(--ink)}
+.pathbox input{flex:1;min-width:0;height:100%;border:0;background:none;padding:0 10px 0 8px;outline:none;text-overflow:ellipsis}
+.pathbox input::placeholder{color:var(--mute)}
+#heroPath{flex:none;padding:0 12px;color:var(--mute);font-size:12.5px;white-space:nowrap}
+.filterrow{display:flex;align-items:center;gap:6px;padding:8px 20px;flex:none;border-bottom:1px solid var(--hairline-soft);
+  overflow-x:auto;scrollbar-width:none}
+body.nofolder .filterrow{display:none!important}
+.search-pill{height:28px;width:150px;flex:none;border:1px solid var(--hairline);border-radius:6px;padding:0 10px;font-size:12.5px;outline:none}
+.search-pill:focus{border-color:var(--ink);box-shadow:0 0 0 1px var(--ink)}
+.search-pill:disabled{opacity:.4}
+#extChips{display:flex;gap:6px}
+.extchip{height:28px;padding:0 10px;border-radius:6px;font-size:12.5px;color:var(--charcoal);background:var(--cloud);white-space:nowrap}
+.extchip:hover{background:var(--hover)}
+.extchip span{color:var(--mute);margin-left:4px;font-variant-numeric:tabular-nums}
+.extchip.on{background:var(--ink);color:#fff}
+.extchip.on span{color:#c3c7d0}
 
-/* ===== content ===== */
-main{max-width:1440px;margin:0 auto;padding:0 48px 120px}
-section{padding-top:48px}
-h2{font-size:32px;font-weight:500;line-height:1.2;text-transform:uppercase}
-.section-head{display:flex;align-items:baseline;justify-content:space-between;
-  gap:24px;flex-wrap:wrap;border-bottom:1px solid var(--hairline);padding-bottom:12px}
-.section-head .count{text-align:right}
-.section-head .count{font-size:14px;font-weight:500;color:var(--mute)}
+/* ===== 작업 화면: 왼쪽 설정 · 오른쪽 결과 ===== */
+.work{flex:1;min-height:0;display:grid;grid-template-columns:416px minmax(0,1fr)}
+.side{overflow-y:auto;background:var(--cloud);border-right:1px solid var(--hairline-soft);padding:16px 16px 28px}
+.stage{min-width:0;min-height:0;display:flex;flex-direction:column}
+.work[data-tab="dirs"]{grid-template-columns:minmax(0,1fr)}
+.work[data-tab="dirs"] .side{display:none}
+.stage>section{flex:1 1 0;min-height:0;display:flex;flex-direction:column}
+h2{font-size:15px;font-weight:600;white-space:nowrap}
+.section-head{display:flex;align-items:center;gap:10px;flex-wrap:wrap;padding:10px 20px;min-height:52px;flex:none}
+.side .section-head{padding:0 4px 12px;min-height:0;justify-content:space-between}
+.count{font-size:12.5px;color:var(--mute);font-variant-numeric:tabular-nums}
+.scroll{flex:1;min-height:0;overflow:auto;scrollbar-gutter:stable}
+.side,.scroll,.tree,.recent-menu,.thead,.dirhead{scrollbar-width:thin;scrollbar-color:#b9bec9 transparent}
+.empty{padding:40px 20px;color:var(--mute);text-align:center}
 
-/* ===== rule chips (filter-chip / filter-chip-active) ===== */
-.chips{display:flex;flex-wrap:wrap;gap:8px;margin-top:18px}
-.chip{border:1px solid var(--hairline);border-radius:9999px;padding:8px 16px;
-  font-size:16px;font-weight:500;background:var(--canvas);color:var(--ink);
-  transition:transform .12s}
-.chip:active{transform:scale(.9)}
-.chip.active{background:var(--ink);color:var(--canvas);border-color:var(--ink)}
+/* 시작 화면 */
+#welcome{display:none;flex:1;align-items:center;justify-content:center;padding:32px}
+body.nofolder #welcome{display:flex}
+body.nofolder .stage>section{display:none!important}
+body.nofolder .work[data-tab="make"] #welcome{display:none}
+body.nofolder .work[data-tab="make"] #mkTreeWrap{display:flex!important}
+.wbox{width:100%;max-width:520px}
+.wbox h1{font-size:26px;font-weight:700;letter-spacing:-.02em;line-height:1.3}
+.wbox>p{margin:10px 0 22px;color:var(--mute)}
+.wrecent{margin-top:28px}
+.wrecent h3{font-size:12.5px;font-weight:600;color:var(--mute);margin-bottom:6px}
 
-/* ===== rule panels: flat, hairline-divided ===== */
-.panel{display:none;border-bottom:1px solid var(--hairline-soft);padding:24px 0}
+/* ===== 고르는 버튼 묶음 ===== */
+.chips{display:grid;grid-template-columns:1fr 1fr;gap:6px}
+.chip{min-height:38px;padding:6px 12px;border-radius:var(--r);border:1px solid var(--hairline);background:var(--canvas);
+  font-size:13.5px;font-weight:500;text-align:left}
+.chip:hover{background:var(--hover)}
+.chip.active{background:var(--ink);border-color:var(--ink);color:#fff}
+.oplabel{font-size:12.5px;font-weight:600;color:var(--mute);margin:14px 0 6px}
+.oplabel:first-child{margin-top:0}
+.seg{display:inline-flex;background:var(--hover);border-radius:var(--r);padding:3px;gap:2px}
+.seg button{height:28px;padding:0 12px;border-radius:6px;font-size:13px;color:var(--mute);white-space:nowrap}
+.seg button:hover{color:var(--ink)}
+.seg button.on{background:var(--canvas);color:var(--ink);font-weight:600;box-shadow:0 1px 2px rgba(22,24,29,.14)}
+.seg button i{font-style:normal;font-variant-numeric:tabular-nums;margin-left:4px}
+.seg+select{display:none}
+
+/* ===== 이름 변경 규칙 ===== */
+.targetrow{display:flex;align-items:center;justify-content:space-between;padding:0 4px 14px}
+.rules{background:var(--canvas);border:1px solid var(--hairline-soft);border-radius:10px;overflow:hidden}
+.rule+.rule{border-top:1px solid var(--hairline-soft)}
+.rulehead{display:grid;grid-template-columns:32px 1fr;column-gap:12px;align-items:center;width:100%;padding:10px 14px;text-align:left}
+.rulehead:hover{background:var(--cloud)}
+.rulehead:focus-visible{outline-offset:-3px}
+.rulehead .nm{font-weight:500}
+.rulehead.active .nm{font-weight:600}
+.rulehead .ds{grid-column:2;font-size:12.5px;color:var(--mute);line-height:1.4}
+.sw{grid-row:1/3;width:32px;height:18px;border-radius:9px;background:#c6cad3;position:relative;transition:background .15s}
+.sw::after{content:"";position:absolute;top:2px;left:2px;width:14px;height:14px;border-radius:50%;background:#fff;transition:transform .15s}
+.rulehead.active .sw{background:var(--ink)}
+.rulehead.active .sw::after{transform:translateX(14px)}
+.panel{display:none;padding:4px 14px 16px 14px}
 .panel.show{display:block}
-.panel h3{font-size:16px;font-weight:500;line-height:1.75;margin-bottom:8px}
-.row{display:flex;gap:12px;flex-wrap:wrap;align-items:center}
-#panel-rebuild .row + .row{margin-top:12px}
-.field{background:var(--cloud);border:2px solid transparent;border-radius:24px;
-  height:40px;padding:8px 16px;outline:none;width:220px;transition:all .12s}
-.field:focus{background:var(--canvas);border-color:var(--ink);box-shadow:0 0 0 6px var(--cloud)}
-.field.narrow{width:90px}
-label.opt{display:inline-flex;align-items:center;gap:8px;font-size:14px;font-weight:500}
-select.field{width:auto;cursor:pointer}
-.hint{font-size:12px;font-weight:500;color:var(--mute);margin-top:8px}
 
-/* ===== preview table: flat rows, hairline dividers ===== */
-.thead,.frow{display:grid;grid-template-columns:48px 1fr 1fr 130px;gap:12px;
-  align-items:center;padding:12px 0}
-.thead{font-size:12px;font-weight:500;color:var(--mute);text-transform:uppercase;
-  border-bottom:1px solid var(--hairline)}
-.frow{border-bottom:1px solid var(--hairline-soft);cursor:pointer}
-.frow .old{font-weight:500}
-.frow .new{color:var(--charcoal)}
-.frow .st{font-size:14px;font-weight:500}
-.frow.changed .st{color:var(--success)}
-.frow.conflict .st,.frow.conflict .new{color:var(--sale)}
-.frow.excluded{color:var(--stone)}
-.frow.excluded .old,.frow.excluded .new{color:var(--stone)}
-.empty{padding:48px 0;color:var(--mute);font-size:16px}
+/* ===== 입력칸 ===== */
+.row{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+.row+.row,.row+.hint,.hint+.row{margin-top:10px}
+.field{height:36px;padding:0 12px;border:1px solid var(--hairline);border-radius:var(--r);background:var(--canvas);
+  outline:none;min-width:0;width:100%}
+.row .field{flex:1 1 130px;width:auto}
+.field::placeholder,.area::placeholder,.tcell::placeholder{color:#7b818e}
+.field:focus,.area:focus{border-color:var(--ink);box-shadow:0 0 0 1px var(--ink)}
+.row .field.narrow{flex:0 0 72px;width:72px}
+select.field{cursor:pointer;padding-right:6px}
+label.opt{display:inline-flex;align-items:center;gap:7px;font-size:13.5px;cursor:pointer;margin-right:8px}
+input[type=checkbox]{width:16px;height:16px;accent-color:var(--ink);cursor:pointer;flex:none}
+.lab{display:block;font-size:12.5px;color:var(--charcoal);margin-bottom:5px;font-weight:500}
+.two{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+.two+.two,.fld+.fld,.two+.fld,.fld+.two{margin-top:12px}
+.area{width:100%;min-height:150px;resize:vertical;padding:10px 12px;border:1px solid var(--hairline);border-radius:var(--r);
+  outline:none;line-height:1.6;background:var(--canvas)}
+details.help{margin-top:10px;font-size:12.5px;color:var(--mute);line-height:1.6}
+details.help summary{cursor:pointer;color:var(--charcoal);font-weight:500;width:max-content}
+details.help p{margin-top:6px}
 
-/* per-file text column (Excel식 채우기) — '파일별 텍스트' 규칙이 켜질 때만 표시 */
-body.textcol .thead, body.textcol .frow{grid-template-columns:48px 1fr 190px 1fr 130px}
-.col-text{display:none}
-body.textcol .col-text{display:block}
-.col-text .cell{position:relative;display:block}
-.tcell{width:100%;background:var(--cloud);border:1px solid transparent;border-radius:8px;
-  height:34px;padding:6px 12px;font-size:14px;color:var(--ink);outline:none}
-.tcell:focus{background:var(--canvas);border-color:var(--ink)}
-.fillh{position:absolute;right:-3px;bottom:-3px;width:11px;height:11px;background:var(--ink);
-  border:2px solid var(--canvas);border-radius:2px;cursor:crosshair;z-index:2}
-.frow.fill-target{background:var(--cloud)}
-.frow.fill-target .tcell{background:var(--canvas)}
-
-/* swatch-dot include toggle (concentric ring = included) */
-.dot{width:12px;height:12px;border-radius:50%;background:var(--ink);
-  box-shadow:0 0 0 2px var(--canvas),0 0 0 4px var(--ink)}
-.frow.excluded .dot{background:var(--canvas);border:1px solid var(--hairline);box-shadow:none}
-
-/* 첫 칸: 순서 변경 손잡이 + 포함 점 */
-.firstcell{display:flex;align-items:center;gap:6px;margin-left:6px}
-.firstcell .dot{margin-left:0}
-.grip{color:var(--stone);font-size:13px;line-height:1;cursor:grab;user-select:none;
-  padding:0 1px;flex:none;letter-spacing:-2px}
-.grip:active{cursor:grabbing}
-.frow.dragging{opacity:.45}
-
-/* 미리보기 도구 (전체 선택/해제) */
-.prev-tools{display:flex;gap:8px;align-items:center}
-.prev-hint{font-size:12px;font-weight:500;color:var(--mute);margin-top:8px}
-
-/* ===== 키워드별 정리: 동적 입력 필드 ===== */
-.kwrow{display:flex;gap:8px;align-items:center;margin-bottom:8px}
-.kwrow .kwnum{width:22px;color:var(--mute);font-size:14px;font-weight:500;text-align:right}
-.kwrow .field{flex:1;max-width:380px}
-.kwdel{width:34px;height:34px;border-radius:9999px;background:var(--cloud);color:var(--ink);
-  font-size:16px;flex:none;transition:transform .12s}
-.kwdel:active{transform:scale(.9)}
+/* 키워드 · 지정값 줄 */
+.kwrow,.maprow{display:flex;gap:6px;align-items:center;margin-bottom:6px}
+.kwnum,.mapnum{width:20px;color:var(--mute);font-size:12.5px;text-align:right;flex:none;font-variant-numeric:tabular-nums}
+.kwrow .field,.maprow .field{flex:1;height:34px;padding:0 10px}
+.maparrow{color:var(--stone);flex:none}
+.kwdel,.mapdel{width:26px;height:26px;border-radius:6px;color:var(--mute);font-size:16px;line-height:1;flex:none}
+.kwdel:hover,.mapdel:hover{background:var(--hover);color:var(--ink)}
 #kwAdd{cursor:ns-resize}
-/* 키워드별 지정값으로 변경: A → B 매핑 줄 */
-.maprow{display:flex;gap:8px;align-items:center;margin-bottom:8px}
-.maprow .mapnum{width:22px;color:var(--mute);font-size:14px;font-weight:500;text-align:right}
-.maprow .field{flex:1;max-width:240px}
-.maprow .maparrow{color:var(--mute);font-weight:500;flex:none}
-.mapdel{width:34px;height:34px;border-radius:9999px;background:var(--cloud);color:var(--ink);
-  font-size:16px;flex:none;transition:transform .12s}
-.mapdel:active{transform:scale(.9)}
+.multibox{margin-top:16px;padding-top:14px;border-top:1px solid var(--hairline-soft)}
+.multihead{display:flex;align-items:center;gap:8px;margin-bottom:6px}
+.multihead b{margin-right:auto}
+.mfrow{display:grid;grid-template-columns:1fr auto;gap:2px 10px;align-items:center;padding:7px 0;
+  border-bottom:1px solid var(--hairline-soft);font-size:12.5px}
+.mfpath{grid-column:1/-1;direction:rtl;text-align:left;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.multiapply{margin-top:12px;display:grid;gap:8px;justify-items:start}
 
-/* ===== PDF · 변환 도구: 선택 가능한 파일 목록 ===== */
-.pdf-listhead{display:flex;justify-content:space-between;align-items:center;
-  border-bottom:1px solid var(--hairline);padding:12px 0;margin-top:18px}
-.pdfrow{display:flex;align-items:center;gap:14px;padding:12px 0;
-  border-bottom:1px solid var(--hairline-soft);cursor:pointer}
-.pdfdot{width:18px;height:18px;border-radius:50%;border:2px solid var(--hairline);
-  flex:none;transition:all .12s}
-.pdfrow.sel .pdfdot{border-color:var(--ink);background:var(--ink);
-  box-shadow:inset 0 0 0 3px var(--canvas)}
-.pdfrow .pname{font-weight:500}
-.pdfrow.sel .pname{color:var(--ink)}
-.pdfrange{flex:none;width:190px;padding:8px 14px;font-size:13px}
-.pdfrow .grip{font-size:14px}
-.pdfrow.movable{cursor:grab}
-.pdfrow.movable:active{cursor:grabbing}
-.pdfseq{flex:none;width:88px;margin-left:auto;padding:8px 8px;font-size:13px;text-align:center}
-/* 숫자 조절 화살표가 폭을 차지해 '순서' 글씨가 잘렸다 — 직접 입력만 쓰므로 숨긴다 */
-.pdfseq::-webkit-outer-spin-button,
-.pdfseq::-webkit-inner-spin-button{-webkit-appearance:none;margin:0}
-.pdfseq{-moz-appearance:textfield;appearance:textfield}
-.pdfrow .pname{flex:1 1 auto;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.pdfrow.dragging{opacity:.45}
-.pdfseqhead{font-size:11px;color:var(--mute);font-weight:500}
-.pdf-actions{margin-top:24px;display:flex;gap:12px;align-items:center;flex-wrap:wrap}
-#pdfResult{font-size:14px;font-weight:500}
-#pdfResult.ok{color:var(--success)}
-#pdfResult.warn{color:var(--sale)}
-#pdfOptions{margin-top:18px}
-#pdfOptions .row{margin-bottom:6px}
+/* ===== 미리보기 표 ===== */
+.prev-tools{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-left:auto}
+.prev-tools select{height:32px;border:1px solid var(--hairline);border-radius:var(--r);padding:0 6px;font-size:13px;background:var(--canvas)}
+.thead,.frow{display:grid;grid-template-columns:52px minmax(0,1fr) minmax(0,1fr) 104px;gap:12px;align-items:center;padding:0 20px}
+.thead{height:30px;font-size:12px;color:var(--mute);border-bottom:1px solid var(--hairline);flex:none;overflow:hidden;scrollbar-gutter:stable}
+.frow{min-height:36px;padding-top:6px;padding-bottom:6px;border-bottom:1px solid var(--hairline-soft);cursor:pointer;
+  overflow-wrap:anywhere;line-height:1.4;content-visibility:auto;contain-intrinsic-size:auto 36px}
+.frow:hover{background:var(--cloud)}
+.frow .new{color:var(--mute)}
+.frow.changed .new{color:var(--ink)}
+.frow .new em{font-style:normal;color:var(--success);background:var(--success-bg);border-radius:3px;box-shadow:0 0 0 1px var(--success-bg)}
+.frow .new em:empty{display:none}
+.frow .st{font-size:12.5px;color:var(--mute)}
+.frow.changed .st{color:var(--success);font-weight:500}
+.frow.conflict{background:var(--sale-bg)}
+.frow.conflict .st{color:var(--sale);font-weight:500}
+.frow.conflict .new{color:var(--sale)}
+.frow.excluded .old,.frow.excluded .new,.frow.excluded .st{color:var(--stone)}
+#rows[data-view=changed] .frow:not(.changed),#rows[data-view=conflict] .frow:not(.conflict){display:none}
+.viewempty{display:none}
+#rows[data-view=changed][data-none],#rows[data-view=conflict][data-none]{display:none}
+#rows[data-none]:not([data-view=all])+.viewempty{display:block}
+.firstcell{display:flex;align-items:center;gap:8px}
+.grip{color:var(--stone);cursor:grab;user-select:none;flex:none;font-size:14px;line-height:1}
+.grip:hover{color:var(--ink)}
+.dot{width:16px;height:16px;border-radius:4px;background:var(--ink) url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='%23fff' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M4 8.3l2.7 2.7L12 5.4'/%3E%3C/svg%3E")}
+.frow.excluded .dot{background:var(--canvas);border:1px solid var(--stone)}
+.frow.dragging,.pdfrow.dragging{opacity:.5;background:var(--hover)}
+.col-text{display:none}
+body.textcol .thead,body.textcol .frow{grid-template-columns:52px minmax(0,1fr) minmax(130px,.7fr) minmax(0,1fr) 104px}
+body.textcol .col-text{display:block}
+.cell{position:relative;display:block}
+.tcell{width:100%;height:30px;border:1px solid var(--hairline);border-radius:6px;padding:0 10px;font-size:13.5px;outline:none;background:var(--canvas)}
+.tcell:focus{border-color:var(--ink);box-shadow:0 0 0 1px var(--ink)}
+.fillh{position:absolute;right:-4px;bottom:-4px;width:11px;height:11px;background:var(--ink);border:2px solid var(--canvas);border-radius:2px;cursor:crosshair}
+.frow.fill-target .tcell{background:var(--success-bg);border-color:var(--success)}
 
-/* ===== sticky action bar ===== */
-.actionbar{position:fixed;left:0;right:0;bottom:0;background:var(--canvas);
-  box-shadow:inset 0 1px 0 var(--hairline-soft);padding:12px 48px;
-  display:flex;align-items:center;gap:12px;z-index:30}
-.actionbar .status{flex:1;font-size:14px;font-weight:500;color:var(--mute)}
-.actionbar .status b{color:var(--ink)}
-.actionbar .status .ok{color:var(--success)}
-.actionbar .status .warn{color:var(--sale)}
+/* 아이콘 */
+.ic{display:inline-block;width:16px;height:16px;flex:none;vertical-align:-3px;background:currentColor;
+  -webkit-mask:var(--m) center/contain no-repeat;mask:var(--m) center/contain no-repeat}
+.ic-dir{--m:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath d='M1.5 4A1.5 1.5 0 0 1 3 2.5h3.1c.4 0 .8.2 1.1.5l.9 1h4.9A1.5 1.5 0 0 1 14.5 5.500v6.500a1.5 1.5 0 0 1-1.5 1.500H3A1.5 1.5 0 0 1 1.5 12z'/%3E%3C/svg%3E");color:#7b8496}
+.ic-file{--m:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='%23000' stroke-width='1.3' stroke-linejoin='round'%3E%3Cpath d='M4 1.800h5l3.2 3.200v9.200H4zM9 1.800V5h3.2'/%3E%3C/svg%3E");color:var(--stone)}
+.frow .ic{margin-right:6px}
 
-/* ===== confirm dialog (geo-selector pattern) ===== */
-.scrim{position:fixed;inset:0;background:rgba(17,17,17,.5);display:none;
-  align-items:center;justify-content:center;z-index:50}
-.scrim.show{display:flex}
-.dialog{background:var(--canvas);padding:48px;max-width:480px;width:90%}
-.dialog h3{font-size:24px;font-weight:500;line-height:1.2;margin-bottom:12px}
-.dialog p{color:var(--mute);margin-bottom:30px}
-.dialog .row{justify-content:flex-end}
-
-footer{border-top:1px solid var(--hairline);margin-top:48px;padding:24px 48px;
-  font-size:9px;font-weight:500;line-height:1.75;color:var(--mute)}
-
-@media (max-width:960px){
-  nav,.hero,main,.actionbar,footer{padding-left:24px;padding-right:24px}
-  .utility{padding:0 24px}
-  .thead,.frow{grid-template-columns:40px 1fr 1fr 90px}
-  body.textcol .thead, body.textcol .frow{grid-template-columns:40px 1fr 130px 1fr 90px}
-  .nav-tabs{justify-content:flex-start;order:3;flex-basis:100%}
-  .nav-tab{padding:8px 2px 10px}
-}
-/* ===== 폴더 정리: 폴더 트리 미리보기 ===== */
-#orgTreeWrap{margin-top:26px}
-.tree{font-family:var(--font-ui);font-size:14px;line-height:1.45;
-  border:1px solid var(--hairline-soft);border-radius:10px;background:var(--cloud);
-  padding:14px 18px;max-height:440px;overflow:auto}
-.tree .empty{border:none;background:none;padding:6px 2px;color:var(--mute)}
-.tree .troot{display:flex;align-items:center;gap:8px;font-weight:700;
-  padding-bottom:8px;margin-bottom:6px;border-bottom:1px solid var(--hairline-soft)}
-.tree .tchildren{margin-left:9px;padding-left:16px;border-left:1px solid var(--hairline)}
-.tree .tfolder{display:flex;align-items:center;gap:8px;padding:4px 0;font-weight:600}
-.tree .tname{color:var(--ink)}
-.tree .tcount{color:var(--mute);font-weight:500;font-size:12px}
-.tree .tfile{display:flex;align-items:center;gap:8px;padding:2px 0;color:var(--charcoal)}
-.tree .tmore{color:var(--mute);font-size:12px;padding:2px 0 2px 2px}
-.tree .ticon{flex:none;width:18px;text-align:center}
-.tree .tbadge{font-size:11px;font-weight:700;border-radius:4px;padding:0 6px;line-height:17px}
-.tree .tnew{color:var(--success);border:1px solid var(--success)}
-.tree .texist{color:var(--mute);border:1px solid var(--hairline);font-weight:600}
-.tree .tbadge{margin-left:auto}
-.tree .tfiles{margin-left:24px;border-left:1px solid var(--hairline-soft);
-  padding-left:14px;margin-top:2px;margin-bottom:8px}
-.tree .tsub{display:flex;align-items:center;gap:8px;padding:2px 0;color:var(--mute);font-size:13px}
-
-/* ===== 폴더 만들기 탭 ===== */
-.mkpanel{display:none;padding:24px 0;border-bottom:1px solid var(--hairline-soft)}
+/* ===== 폴더 구조 ===== */
+.tree{flex:1;min-height:0;overflow:auto;padding:4px 20px 20px;line-height:1.45}
+.tree .troot{display:flex;align-items:center;gap:8px;font-weight:600;padding:4px 0}
+.tree .tchildren{margin-left:7px;padding-left:18px;border-left:1px solid var(--hairline)}
+.tree .tfolder{display:flex;align-items:center;gap:8px;padding:5px 0;font-weight:500}
+.tree .tcount{color:var(--mute);font-weight:400;font-size:12.5px}
+.tree .tfiles{margin:0 0 8px 7px;padding-left:18px;border-left:1px solid var(--hairline-soft)}
+.tree .tfile,.tree .tsub{display:flex;align-items:center;gap:8px;padding:2px 0;color:var(--charcoal);font-size:13px}
+.tree .tmore{color:var(--mute);font-size:12.5px;padding:2px 0 2px 24px}
+.tree .tbadge{font-size:12px;font-weight:500;border-radius:4px;padding:1px 7px}
+.tree .tnew{color:var(--success);background:var(--success-bg)}
+.tree .texist{color:var(--mute);background:var(--hover)}
+#orgTreeWrap{border-bottom:1px solid var(--hairline)}
+.mkpanel{display:none;margin-top:16px}
 .mkpanel.show{display:block}
-.mkpanel h3{font-size:16px;font-weight:500;line-height:1.75;margin-bottom:8px}
-.area{background:var(--cloud);border:2px solid transparent;border-radius:16px;
-  padding:12px 16px;outline:none;width:100%;max-width:520px;min-height:132px;resize:vertical;
-  font-family:var(--font-ui);font-size:15px;line-height:1.6;color:var(--ink);transition:all .12s}
-.area:focus{background:var(--canvas);border-color:var(--ink);box-shadow:0 0 0 6px var(--cloud)}
-.area.half{max-width:320px}
-.mk-two{display:flex;gap:18px;flex-wrap:wrap}
-.mk-two .col{display:flex;flex-direction:column;gap:8px}
-.mk-two .col .lbl{font-size:12px;font-weight:500;color:var(--mute);text-transform:uppercase}
-#mkCommon{padding:24px 0;border-bottom:1px solid var(--hairline-soft)}
-#mkTreeWrap{margin-top:26px}
-.mk-actions{margin-top:18px;display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+.mk-actions{margin-top:8px;display:flex;gap:6px;flex-wrap:wrap}
+#mkCommon{margin-top:20px;padding-top:16px;border-top:1px solid var(--hairline)}
+#kwBox{margin-top:16px}
 
-/* 폴더 아이콘 (이름 변경 미리보기에서 폴더 구분) */
-.ficon{margin-right:6px}
-
-/* 자동저장 표시 · 최근 작업 이력 */
-.utility .saved{color:var(--mute)}
-.utility button{font-size:12px;font-weight:500;text-decoration:underline;text-underline-offset:3px}
-#histBox{margin-top:48px;border-top:1px solid var(--hairline);padding-top:18px}
-#histBox summary{font-size:14px;font-weight:500;cursor:pointer;list-style:none}
-#histBox summary::-webkit-details-marker{display:none}
-#histBox summary::before{content:"▸ ";color:var(--mute)}
-#histBox[open] summary::before{content:"▾ "}
-.hrow{display:grid;grid-template-columns:150px 110px 1fr auto;gap:12px;padding:8px 0;
-  border-bottom:1px solid var(--hairline-soft);font-size:13px}
-.hrow .htime{color:var(--mute);font-weight:500}
-.hrow .hkind{font-weight:500}
-.hrow .gobtn{align-self:center}
-@media (max-width:960px){          /* 좁은 화면: 버튼을 아랫줄로 내린다 */
-  .hrow{grid-template-columns:110px 90px 1fr}
-  .hrow .gobtn{grid-column:1/-1;justify-self:start;margin:4px 0 0}
-}
-
-/* ===== 작업한 폴더로 이동 ===== */
-.gobtn{border:1px solid var(--hairline);background:var(--canvas);color:var(--ink);
-  border-radius:999px;height:26px;padding:0 12px;font-size:12px;font-weight:500;
-  cursor:pointer;white-space:nowrap;vertical-align:middle;margin-left:4px}
-.gobtn:hover{background:var(--cloud)}
-.recent-wrap{position:relative}
-.recent-menu{display:none;position:absolute;right:0;top:calc(100% + 6px);z-index:60;
-  min-width:min(300px,calc(100vw - 48px));max-width:min(560px,calc(100vw - 48px));
-  background:var(--canvas);
-  border:1px solid var(--hairline);border-radius:12px;padding:6px;
-  box-shadow:0 12px 32px rgba(0,0,0,.14)}
-.recent-menu.show{display:block}
-.recent-item{display:block;width:100%;text-align:left;background:none;border:0;cursor:pointer;
-  padding:9px 12px;border-radius:8px;font-size:13px;color:var(--ink);
-  white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.recent-item:hover{background:var(--cloud)}
-.recent-empty{padding:10px 12px;font-size:13px;color:var(--mute)}
-
-/* ===== 키워드별 지정값으로 변경: 여러 폴더에 한꺼번에 적용 ===== */
-.multibox{margin-top:22px;padding-top:18px;border-top:1px solid var(--hairline)}
-.multihead{display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:8px}
-.multihead b{font-size:14px}
-#mapFolderList{margin-top:12px}
-.mfrow{display:grid;grid-template-columns:1fr auto auto;gap:12px;align-items:center;
-  padding:8px 0;border-bottom:1px solid var(--hairline-soft);font-size:13px}
-.mfpath{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.mfcount{white-space:nowrap;font-weight:500}
-.multiapply{display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin-top:14px}
-@media (max-width:960px){
-  .mfrow{grid-template-columns:1fr auto}
-  .mfrow .gobtn{grid-column:1/-1;justify-self:start;margin:4px 0 0}
-}
-@media (max-width:960px){
-  /* 좁은 화면에선 nav 가 줄바꿈돼 버튼이 가운데로 온다. 버튼 오른쪽 끝에 맞추면
-     메뉴가 화면 밖으로 넘치므로, 화면 좌우 여백에 맞춰 편다. */
-  .recent-menu{position:fixed;left:24px;right:24px;min-width:0;max-width:none}
-}
+/* ===== PDF · 변환 ===== */
+#pdfOptions{margin-top:18px;padding-top:16px;border-top:1px solid var(--hairline)}
+#pdfOptions .row>.hint{flex:none}
+#pdfOptions .row>.hint:last-child:not(:first-child){flex:1 1 100%}
+.pdfrow{display:flex;align-items:center;gap:12px;min-height:40px;padding:4px 20px;border-bottom:1px solid var(--hairline-soft);cursor:pointer}
+.pdfrow:hover{background:var(--cloud)}
+.pdfrow.sel{background:var(--cloud)}
+.pdfrow.movable{cursor:grab}
+.pdfrow .pname{flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.pdfrow.sel .pname{font-weight:500}
+.pdfdot{width:16px;height:16px;border-radius:4px;border:1px solid var(--stone);flex:none;background:var(--canvas)}
+.pdfrow.sel .pdfdot{border-color:var(--ink);background:var(--ink) url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='1 1 14 14' fill='none' stroke='%23fff' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M4 8.300l2.7 2.700L12 5.4'/%3E%3C/svg%3E")}
+.pdfrow .field{height:30px;font-size:13px;padding:0 10px;flex:none}
+.pdfrange{width:180px}
+.pdfseq{width:64px;text-align:center;-moz-appearance:textfield;appearance:textfield}
+.pdfseq::-webkit-outer-spin-button,.pdfseq::-webkit-inner-spin-button{-webkit-appearance:none;margin:0}
+#pdfResult:empty{display:none}
+#pdfResult{margin:0 20px 12px;padding:12px 16px;border-radius:var(--r);background:var(--cloud);max-height:34vh;overflow:auto;flex:none;overflow-wrap:anywhere}
+#pdfResult.ok{background:var(--success-bg);color:var(--success)}
+#pdfResult.warn{background:var(--sale-bg);color:var(--sale)}
 
 /* ===== 폴더 목록 ===== */
-.dirlead{margin:4px 0 6px}
-.dirbar{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-top:14px}
-.dirbar .field{height:40px;padding:8px 16px;font-size:14px}
-#dirFilter{flex:1 1 280px;min-width:200px;width:auto}
-#dirFilterMode{width:auto}
-#dirFind,#dirRepl{width:170px}
-.dirhead,.dirrow{display:grid;grid-template-columns:40px minmax(0,1fr) minmax(0,1.2fr) 160px 64px;
-  gap:12px;align-items:center}
-.dirhead{margin-top:22px;padding:10px 0;font-size:12px;font-weight:500;color:var(--mute);
-  border-bottom:1px solid var(--hairline)}
-.dirrow{padding:6px 0;border-bottom:1px solid var(--hairline-soft);cursor:pointer}
+.dirbar{display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:0 20px 10px;flex:none}
+.dirbar .field{width:auto;height:32px;font-size:13px}
+.dirbar .sep{width:1px;height:20px;background:var(--hairline);margin:0 4px}
+#dirFilter{flex:0 1 320px}
+#dirFind,#dirRepl{width:150px}
+.dirhead,.dirrow{display:grid;grid-template-columns:24px minmax(0,1fr) minmax(0,1.200fr) 170px 56px;gap:12px;align-items:center;padding:0 20px}
+.dirhead{height:32px;font-size:12px;color:var(--mute);border-bottom:1px solid var(--hairline);flex:none;overflow:hidden;scrollbar-gutter:stable}
+.dirrow{height:42px;border-bottom:1px solid var(--hairline-soft);cursor:pointer;content-visibility:auto;contain-intrinsic-size:auto 42px}
 .dirrow:hover,.dirrow.sel{background:var(--cloud)}
-.dirrow:hover .dirname,.dirrow.sel .dirname{background:var(--canvas)}
-.dirchk{width:18px;height:18px;margin:0 auto;display:block;accent-color:var(--ink);cursor:pointer}
-.dircur{font-weight:500;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.dirrow .dirname{width:100%;box-sizing:border-box;height:36px;padding:6px 14px;font-size:14px}
+.dirchk{display:block}
+.dircur{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.dirrow .dirname{height:32px}
 .dirrow.changed .dirname{border-color:var(--success)}
 .dirrow.bad .dirname{border-color:var(--sale)}
-.dirrow .dirname:focus{border-color:var(--ink)}
-.dirmsg{font-size:12px;font-weight:500;color:var(--mute);white-space:nowrap;
-  overflow:hidden;text-overflow:ellipsis}
+.dirmsg{font-size:12.5px;color:var(--mute);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .dirrow.changed .dirmsg{color:var(--success)}
 .dirrow.bad .dirmsg{color:var(--sale)}
-.dirmsg:empty{visibility:hidden}
-.dirrow .diropen{opacity:0;transition:opacity .12s;margin:0}
-.dirrow:hover .diropen,.dirrow .diropen:focus{opacity:1}
-#dirRows{max-height:62vh;overflow:auto}
-@media (max-width:960px){
-  .dirhead,.dirrow{grid-template-columns:32px minmax(0,1fr) minmax(0,1fr)}
+.diropen{opacity:0}
+.dirrow:hover .diropen,.diropen:focus{opacity:1}
+
+/* ===== 실행 줄 ===== */
+.actionbar{flex:none;display:flex;align-items:center;gap:8px;padding:10px 20px;min-height:62px;
+  background:var(--canvas);border-top:1px solid var(--hairline);z-index:5}
+.status{flex:1;min-width:0;color:var(--charcoal);overflow-wrap:anywhere}
+.work[data-tab="pdf"]~.actionbar #btnRun,.work[data-tab="pdf"]~.actionbar #btnUndo,
+.work:not([data-tab="pdf"])~.actionbar #pdfRun{display:none}
+.gobtn{height:26px;padding:0 10px;border:1px solid var(--hairline);border-radius:6px;background:var(--canvas);color:var(--ink);
+  font-size:12.5px;white-space:nowrap}
+.gobtn:hover{background:var(--cloud)}
+
+/* ===== 펼침 메뉴 · 알림 · 확인 창 ===== */
+.recent-wrap{position:relative}
+.recent-menu{display:none;position:absolute;right:0;top:calc(100% + 6px);z-index:60;width:min(480px,calc(100vw - 40px));
+  max-height:min(560px,70vh);overflow:auto;background:var(--canvas);border:1px solid var(--hairline);border-radius:10px;padding:6px;
+  box-shadow:0 12px 32px rgba(22,24,29,.16)}
+.recent-menu.show{display:block}
+.recent-row{display:flex;align-items:center;gap:6px;border-radius:6px;padding-right:8px}
+.recent-row:hover{background:var(--cloud)}
+.recent-item{flex:1;min-width:0;text-align:left;padding:7px 10px;border-radius:6px;font-weight:500}
+.recent-item span{display:block;font-size:12px;font-weight:400;color:var(--mute);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.recent-empty{padding:12px;color:var(--mute);font-size:13px}
+.hrow{display:grid;grid-template-columns:1fr auto;gap:2px 12px;align-items:center;padding:10px;border-bottom:1px solid var(--hairline-soft);font-size:13px}
+.hrow:last-child{border-bottom:0}
+.hrow .hmeta{color:var(--mute);font-size:12px;overflow-wrap:anywhere}
+.hrow .gobtn{grid-row:1/3;grid-column:2}
+.toast{position:fixed;left:50%;bottom:80px;transform:translateX(-50%);z-index:70;display:none;align-items:center;gap:14px;
+  background:var(--ink);color:#fff;border-radius:10px;padding:10px 10px 10px 18px;box-shadow:0 10px 30px rgba(22,24,29,.28);max-width:calc(100vw - 40px)}
+.toast.show{display:flex}
+.toast button{height:30px;padding:0 12px;border-radius:6px;background:rgba(255,255,255,.16);color:#fff;font-size:13px;font-weight:500;white-space:nowrap}
+.toast button:hover{background:rgba(255,255,255,.26)}
+.toast :focus-visible{outline-color:#fff}
+.scrim{position:fixed;inset:0;background:rgba(22,24,29,.42);display:none;align-items:center;justify-content:center;z-index:80;padding:20px}
+.scrim.show{display:flex}
+.dialog{background:var(--canvas);border-radius:14px;padding:26px 28px 22px;max-width:480px;width:100%;box-shadow:0 24px 60px rgba(22,24,29,.3)}
+.dialog h3{font-size:18px;font-weight:600;margin-bottom:8px}
+.dialog p{color:var(--charcoal);margin-bottom:22px;overflow-wrap:anywhere;max-height:50vh;overflow:auto}
+.dialog .row{justify-content:flex-end}
+
+@media (max-width:1240px){
+  .work{grid-template-columns:360px minmax(0,1fr)}
+  .saved{display:none}
+}
+/* 좁은 창: 한 줄로 쌓고 화면 전체를 굴린다 */
+@media (max-width:920px){
+  html,body{height:auto}
+  body{display:block;overflow:visible}
+  .top{height:auto;flex-wrap:wrap;gap:0 16px;padding:8px 16px 0}
+  .nav-tabs{order:3;flex-basis:100%;overflow-x:auto;height:42px;scrollbar-width:none}
+  .nav-tab{padding:0 10px}
+  .folderbar{flex-wrap:wrap;padding:10px 16px}
+  .pathbox{order:-1;flex-basis:100%}
+  .filterrow{padding:8px 16px}
+  .work,.work[data-tab="dirs"]{display:block}
+  .side{border-right:0;border-bottom:1px solid var(--hairline-soft);overflow:visible}
+  .stage,.stage>section{display:block}
+  .scroll,.tree{overflow:visible}
+  .section-head,.thead,.frow,.pdfrow,.dirhead,.dirrow,.dirbar{padding-left:16px;padding-right:16px}
+  .prev-tools{margin-left:0}
+  .thead,.frow{grid-template-columns:44px minmax(0,1fr) minmax(0,1fr) 72px;gap:8px}
+  body.textcol .thead,body.textcol .frow{grid-template-columns:44px minmax(0,1fr) 100px minmax(0,1fr) 72px}
+  .dirhead,.dirrow{grid-template-columns:20px minmax(0,1fr) minmax(0,1fr)}
   .dirhead span:nth-child(n+4),.dirrow .diropen{display:none}
+  .dirrow{height:auto;padding-top:5px;padding-bottom:5px}
   .dirrow .dirmsg{grid-column:2/-1}
   .dirrow .dirmsg:empty{display:none}
-  .nav-tabs{flex-wrap:wrap;row-gap:0}
+  .pdfrange{width:110px}
+  .actionbar{position:sticky;bottom:0;flex-wrap:wrap;padding:10px 16px}
+  .actionbar .status{flex-basis:100%}
+  .actionbar kbd{display:none}
 }
+@media (prefers-reduced-motion:reduce){*{transition:none!important}}
 </style>
 </head>
-<body>
+<body class="nofolder">
 
 <div class="connlost" id="connLost" role="alert">
   <b>FileForge 프로그램과 연결이 끊겼습니다.</b>
   FileForge 를 다시 실행하면 새 창이 열립니다. 이 탭은 닫아도 됩니다.
 </div>
 
-<div class="utility"><span>FileForge — 파일 자동화 도구</span>
-  <span class="saved" id="savedAt">자동저장 대기 중</span>
-  <button onclick="clearDraft()" title="입력한 규칙·목록을 모두 비웁니다">입력 초기화</button></div>
-
-<nav>
-  <span class="wordmark">FileForge</span>
-  <div class="nav-tabs">
+<header class="top">
+  <span class="brand"><img src="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAADAAAAAwCAMAAABg3Am1AAAAwFBMVEXbpdH43VjQWp22T6zg3NuvY+DQLInq15b/5jPVJHOpJmjPmaH4bGz///+uTmujOsLaY3PepnPeYaWlZOj/AP+sbue6iqbhZafgZaf3ZWf2Y2esb+h/f/9/f39/AH/TI3LhKXnJKo3eKnvQJo7JKYyqVarBX8CfPYP/AADoRm7iOXK3atPTZbHvVmnIKo39/f3YKHbDaMXkY5u0LqatM7EAAAC8LJvkWJH+3C/eMXXjZKTHW7WtbeHiSYX5ZGq0WclWT1k5AAAAQHRSTlP/+fr+/Pr79v75/vkIAfr/7PcLCwGx/WGxYbFhAgICDmJgsA2zA//+Af///v7+/v/+//7//wD+//7+/v/5//r/oXBROwAAAlFJREFUeNqVlueWokAQRosmSxhzGJ08G3QNyFoGVHz/t9pqobUBcfH7fW9VdXUfDoCInoetYedw+CNnec5UpN9rotcmGBBHiENd1+/y02nEeogvXBhhq5PHizwZUb9JBnijFuGHw//4c5Pmiwct7FTkyehjE2j+ynwU9RBaB70yH0ZhE4YP8GEY9aCjP8CHUR9u1l+W8BTI86e9nAIfQo6HbPZ5PitQfVjIATXPZwSa/WdW6P7K8yGcTvJ597KgmYri0FASv9mQkCrLvKCZW0th7Fp/wwP0sBMnI2iaBqa1tRzBb5Icj/Ckp8qJb18I3VrNV6iBygR6xsfjMTxR1CS0diE4qkoNaCCJ5jgXVjzCYJcOjsIH2rAzyjNOAisREhhjlw7Kljdg7EJPeGSBh62Y2BANpGnMOBqGMbkmLxhrli6JBjI1rRYEu91O5hPhb5L12lhPE4EPZJpmo+EEkiDOcOGFQFeWxFLqkiAOfeXnc2MqGiS8n+dJkPlEEPxW8e1Jjh9Dhk8EenMU4ut2vv5FSPm0g6Z1fZPmL9YXguDTMywWqq9YjaBYfzyDDH8VGiX8Wbjyczu9B8dq1IJbPBck/iIoSi2Y3OJJkPl5wPi3wjFL+RlkeDJqFN8kfneT54KMJzHrZfW5UOQZs0v5jJDyO3Z7P6lQ4LlSyscz+H6En8XP8PEIP4sH8PUQH7uAH9XnieMBwg/8NirXf0YX2q9fhlGRr7uuB/iKb5+GXam+iy7/OXlFfLcpd/dP5QdIPBew3ca39097d3f/Axe934j4D1/Kdk2zQjZ5AAAAAElFTkSuQmCC" alt="">FileForge</span>
+  <nav class="nav-tabs" aria-label="기능">
     <button class="nav-tab active" data-tab="rename" onclick="switchTab('rename')">이름 변경</button>
     <button class="nav-tab" data-tab="organize" onclick="switchTab('organize')">폴더 정리</button>
     <button class="nav-tab" data-tab="make" onclick="switchTab('make')">폴더 만들기</button>
     <button class="nav-tab" data-tab="dirs" onclick="switchTab('dirs')">폴더 목록</button>
     <button class="nav-tab" data-tab="pdf" onclick="switchTab('pdf')">PDF · 변환</button>
+  </nav>
+  <div class="top-end">
+    <span class="saved" id="savedAt"></span>
+    <div class="recent-wrap">
+      <button class="link" onclick="toggleMenu(event,'histMenu')">작업 이력</button>
+      <div class="recent-menu" id="histMenu" onclick="event.stopPropagation()"><div id="histRows"></div></div>
+    </div>
+    <button class="link" onclick="clearDraft()" title="입력한 규칙·목록을 모두 비웁니다. 파일은 바뀌지 않습니다">입력 초기화</button>
   </div>
-  <input id="extFilter" class="search-pill" placeholder="확장자 필터 (jpg,png)"
-         oninput="debounceReload()">
-  <button class="btn btn-primary btn-sm" onclick="pickFolder()">폴더 선택</button>
-  <div class="recent-wrap">
-    <button class="btn btn-secondary btn-sm" onclick="toggleRecent(event)"
-            title="최근에 작업한 폴더를 탐색기에서 엽니다">최근 폴더 ▾</button>
-    <div class="recent-menu" id="recentMenu"></div>
-  </div>
-</nav>
+</header>
 
-<div class="hero">
-  <h1 id="heroTitle">Forge<br>Every File.</h1>
-  <div class="sub">규칙을 고르면 결과가 즉시 미리보기로 나타납니다. 실행 전에는 어떤 파일도 바뀌지 않고, 실행 후에도 한 번에 되돌릴 수 있습니다.</div>
-  <div class="cta-row">
-    <button class="btn btn-on-image" onclick="pickFolder()">폴더 선택하기</button>
-    <span class="path" id="heroPath"></span>
+<div class="folderbar">
+  <button class="btn btn-primary" onclick="pickFolder()">폴더 선택</button>
+  <label class="pathbox"><span class="ic ic-dir"></span>
+    <input id="folderPath" spellcheck="false" autocomplete="off" aria-label="작업할 폴더 주소"
+           placeholder="폴더 주소를 붙여넣고 Enter 를 눌러도 됩니다"
+           onfocus="this.select()" onkeydown="onPathKey(event)" onblur="syncFolderBar()">
+    <span id="heroPath"></span></label>
+  <div class="recent-wrap">
+    <button class="btn btn-secondary" onclick="toggleRecent(event)" title="최근에 쓴 폴더로 바로 바꿉니다">최근 폴더</button>
+    <div class="recent-menu" id="recentMenu" onclick="event.stopPropagation()"></div>
   </div>
+  <button class="btn btn-secondary" id="btnOpen" onclick="openFolder()" disabled title="탐색기에서 이 폴더 열기">탐색기로 열기</button>
+  <button class="btn btn-secondary" id="btnReload" onclick="reload()" disabled title="폴더 내용을 다시 읽습니다">새로고침</button>
 </div>
 
-<main>
-  <!-- ===== 이름 변경 탭 ===== -->
+<div class="filterrow" id="filterRow">
+  <input id="extFilter" class="search-pill" placeholder="확장자 (jpg, png)" aria-label="확장자 필터" oninput="debounceReload()">
+  <div id="extChips"></div>
+</div>
+
+<div class="work" id="work" data-tab="rename">
+<div class="side">
+  <!-- ===== 이름 변경 ===== -->
   <section id="tab-rename">
-    <div class="section-head"><h2>Rules</h2><span class="count">칩을 눌러 규칙을 켜고 끄세요 — 위에서 아래 순서로 적용됩니다</span></div>
-    <div class="row" id="targetRow" style="margin-top:18px">
-      <span class="hint">변경 대상</span>
-      <select class="field" id="renameTarget" onchange="onTargetChange()">
-        <option value="files">파일만</option>
-        <option value="dirs">폴더만</option>
-        <option value="both">파일 + 폴더</option>
-      </select>
-      <span class="hint">아래 <b>모든 규칙</b>이 폴더 이름에도 똑같이 적용됩니다. 폴더는 확장자가 없어서 이름 전체가 바뀌고, 미리보기에서 📁 로 표시됩니다.</span>
+    <div class="targetrow">
+      <span class="lab" style="margin:0">변경 대상</span>
+      <span><span class="seg" data-for="renameTarget">
+        <button data-v="files">파일만</button><button data-v="dirs">폴더만</button><button data-v="both">둘 다</button></span>
+      <select id="renameTarget" onchange="onTargetChange()">
+        <option value="files">파일만</option><option value="dirs">폴더만</option><option value="both">파일 + 폴더</option>
+      </select></span>
     </div>
-    <div class="chips">
-      <button class="chip" data-rule="rebuild" onclick="toggleRule(this)">이름 새로 입력</button>
-      <button class="chip" data-rule="mapname" onclick="toggleRule(this)">키워드별 지정값으로 변경</button>
-      <button class="chip" data-rule="replace" onclick="toggleRule(this)">찾기 / 바꾸기</button>
-      <button class="chip" data-rule="clean" onclick="toggleRule(this)">자동 정리</button>
-      <button class="chip" data-rule="affix" onclick="toggleRule(this)">접두사 / 접미사</button>
-      <button class="chip" data-rule="pertext" onclick="toggleRule(this)">파일별 텍스트</button>
-      <button class="chip" data-rule="date" onclick="toggleRule(this)">날짜 붙이기</button>
-      <button class="chip" data-rule="seq" onclick="toggleRule(this)">순번 매기기</button>
-      <button class="chip" data-rule="case" onclick="toggleRule(this)">대소문자</button>
-    </div>
+    <div class="section-head"><h2>규칙</h2><button class="link" id="rulesOff" onclick="allRulesOff()">모두 끄기</button></div>
 
-    <div class="panel" id="panel-rebuild">
-      <h3>이름 새로 입력 — 기존 이름을 지우고 통째로 새 값을 넣습니다</h3>
-      <div class="row">
-        <select class="field" id="rebuildMode" onchange="onRebuildModeChange()">
-          <option value="number">숫자 순번 (1, 2, 3… 자릿수 선택)</option>
-          <option value="common">공통 이름 (겹치면 _1, _2, _3…)</option>
-          <option value="perfile">파일별 입력 (직접 / 드래그 / 붙여넣기)</option>
-        </select>
-        <span class="hint">이 규칙을 켜면 확장자만 남기고 이름이 새 값으로 바뀝니다. 다른 규칙(접두사·날짜 등)과 함께 쓰면 그 위에 덧붙여집니다.</span>
-      </div>
-      <div class="row" id="rebuildNumberOpts">
-        <input class="field" id="rebuildBase" placeholder="앞에 붙일 이름 (선택)" oninput="recompute()">
-        <span class="hint">시작 번호</span>
-        <input class="field narrow" id="rebuildStart" type="number" value="1" min="0" oninput="recompute()">
-        <span class="hint">자릿수 (앞에 0 채우기)</span>
-        <input class="field narrow" id="rebuildPad" type="number" value="3" min="1" max="6" oninput="recompute()">
-        <span class="hint" id="rebuildPadEx"></span>
-      </div>
-      <div class="row" id="rebuildCommonOpts" style="display:none">
-        <input class="field" id="rebuildCommon" placeholder="모든 파일에 넣을 이름 (예: 보고서)" oninput="recompute()">
-        <span class="hint">파일이 여러 개면 겹치지 않도록 뒤에 <b>_1, _2, _3…</b> 이 자동으로 붙습니다.</span>
-      </div>
-      <div class="row" id="rebuildPerfileOpts" style="display:none">
-        <span class="hint">아래 미리보기의 <b>‘붙일 텍스트’</b> 칸에 파일마다 새 이름을 입력하세요. 칸 오른쪽 아래 ■ 손잡이를 아래로 드래그하면 같은 값이 연속으로 채워지고, 복사·붙여넣기(엑셀에서 여러 줄 붙여넣기 포함)로 한꺼번에 채울 수 있습니다.</span>
-      </div>
-    </div>
-    <div class="panel" id="panel-mapname">
-      <h3>키워드별 지정값으로 변경 — 기존 이름이 왼쪽 값과 <b>정확히 같으면</b> 오른쪽 값으로 바꿉니다</h3>
-      <p class="hint" style="margin-bottom:12px">확장자는 그대로 유지됩니다. 예) 왼쪽 <b>1</b> → 오른쪽 <b>1_이력서</b> 로 두면 <b>1.pdf</b> 가 <b>1_이력서.pdf</b> 로 바뀝니다.
-        빈 칸·매칭 안 되는 파일은 그대로 둡니다. 입력칸에서 <b>Enter</b>를 누르면 같은 칸의 <b>아랫줄</b>로 내려가고
-        (마지막 줄이면 새 줄이 생깁니다), <b>Ctrl+Enter</b>는 그 자리 아래에 줄을 하나 끼워 넣습니다.<br>
-        <b>방향키</b>로 칸 사이를 옮겨 다닐 수 있고, 그렇게 옮긴 칸에서 <b>F2</b>를 누르면 그 칸을 고쳐 쓸 수 있습니다.</p>
-      <div id="mapFields"></div>
-      <button class="btn btn-secondary btn-sm" onclick="addMapRow()">＋ 줄 추가</button>
-
-      <div class="multibox">
-        <div class="multihead">
-          <b>여러 폴더에 한꺼번에 적용</b>
-          <button class="btn btn-secondary btn-sm" onclick="pickManyFolders()">여러 폴더 선택</button>
-          <button class="gobtn" id="mapClear" onclick="clearMapFolders()" style="display:none">선택 해제</button>
-        </div>
-        <p class="hint">폴더 선택창에서 <b>드래그</b>하거나 <b>Ctrl</b>을 누른 채 클릭하면 여러 폴더를 한 번에 고를 수 있습니다.
-          고른 모든 폴더에서 위 규칙에 해당하는 파일 이름이 함께 바뀝니다.
-          (위쪽 미리보기 표는 지금 선택된 폴더 하나만 보여줍니다)</p>
-        <div id="mapFolderList"></div>
-        <div class="multiapply" id="mapApplyRow" style="display:none">
-          <button class="btn btn-primary btn-sm" id="mapApplyBtn" onclick="askApplyMap()">여러 폴더에 적용</button>
-          <span class="hint" id="mapApplyInfo"></span>
+    <div class="rules">
+      <div class="rule">
+        <button class="rulehead" data-rule="rebuild" onclick="toggleRule(this)"><span class="sw"></span><span class="nm">이름 새로 입력</span><span class="ds">기존 이름을 지우고 새 이름을 넣습니다</span></button>
+        <div class="panel" id="panel-rebuild">
+          <div class="row"><select class="field" id="rebuildMode" onchange="onRebuildModeChange()">
+            <option value="number">숫자 순번 (1, 2, 3…)</option>
+            <option value="common">공통 이름 (겹치면 _1, _2, _3…)</option>
+            <option value="perfile">파일마다 직접 입력</option>
+          </select></div>
+          <div id="rebuildNumberOpts" style="margin-top:12px">
+            <div class="fld"><label class="lab" for="rebuildBase">앞에 붙일 이름</label>
+              <input class="field" id="rebuildBase" placeholder="비워도 됩니다 (예: 사진_)" oninput="recompute()"></div>
+            <div class="two"><div><label class="lab" for="rebuildStart">시작 번호</label>
+              <input class="field" id="rebuildStart" type="number" value="1" min="0" oninput="recompute()"></div>
+              <div><label class="lab" for="rebuildPad">자릿수 (앞에 0 채우기)</label>
+              <input class="field" id="rebuildPad" type="number" value="3" min="1" max="6" oninput="recompute()"></div></div>
+            <p class="hint" id="rebuildPadEx" style="margin-top:8px"></p>
+          </div>
+          <div id="rebuildCommonOpts" style="display:none;margin-top:12px">
+            <input class="field" id="rebuildCommon" placeholder="모든 파일에 넣을 이름 (예: 보고서)" oninput="recompute()">
+            <p class="hint" style="margin-top:8px">파일이 여러 개면 뒤에 <b>_1, _2, _3…</b> 이 자동으로 붙습니다.</p>
+          </div>
+          <p class="hint" id="rebuildPerfileOpts" style="display:none;margin-top:10px">오른쪽 표의 <b>붙일 텍스트</b> 칸에 파일마다 새 이름을 적으세요. 엑셀에서 여러 줄을 붙여넣을 수 있고, 칸 모서리의 ■ 를 끌면 같은 값이 채워집니다.</p>
         </div>
       </div>
-    </div>
-    <div class="panel" id="panel-replace">
-      <h3>찾기 / 바꾸기</h3>
-      <div class="row">
-        <input class="field" id="findText" placeholder="찾을 텍스트" oninput="recompute()">
-        <input class="field" id="replaceText" placeholder="바꿀 텍스트" oninput="recompute()">
-        <label class="opt"><input type="checkbox" id="useRegex" onchange="recompute()"> 정규식</label>
+
+      <div class="rule">
+        <button class="rulehead" data-rule="mapname" onclick="toggleRule(this)"><span class="sw"></span><span class="nm">키워드별 지정값으로 변경</span><span class="ds">이름이 왼쪽 값과 같으면 오른쪽 값으로 바꿉니다</span></button>
+        <div class="panel" id="panel-mapname">
+          <p class="hint" style="margin-bottom:10px">예) <b>1</b> → <b>1_이력서</b> 로 두면 1.pdf 가 1_이력서.pdf 가 됩니다. 엑셀의 두 열을 그대로 붙여넣어도 됩니다.</p>
+          <div id="mapFields"></div>
+          <button class="btn btn-secondary btn-sm" onclick="addMapRow()">줄 추가</button>
+          <details class="help"><summary>키보드로 빠르게 입력하기</summary>
+            <p><b>Enter</b> 아랫줄로 (마지막 줄이면 새 줄) · <b>Ctrl+Enter</b> 바로 아래에 줄 끼워 넣기 · <b>방향키</b> 칸 이동 · <b>F2</b> 칸 고쳐 쓰기</p></details>
+          <div class="multibox">
+            <div class="multihead"><b>여러 폴더에 한꺼번에 적용</b>
+              <button class="gobtn" id="mapClear" onclick="clearMapFolders()" style="display:none">선택 해제</button>
+              <button class="btn btn-secondary btn-sm" onclick="pickManyFolders()">여러 폴더 선택</button></div>
+            <p class="hint">선택창에서 끌거나 <b>Ctrl</b> 을 누른 채 클릭하면 여러 폴더를 고를 수 있습니다. 오른쪽 표에는 위에서 고른 폴더 하나만 보입니다.</p>
+            <div id="mapFolderList"></div>
+            <div class="multiapply" id="mapApplyRow" style="display:none">
+              <span class="hint" id="mapApplyInfo"></span>
+              <button class="btn btn-primary btn-sm" id="mapApplyBtn" onclick="askApplyMap()">여러 폴더에 적용</button>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="rule">
+        <button class="rulehead" data-rule="replace" onclick="toggleRule(this)"><span class="sw"></span><span class="nm">찾기 / 바꾸기</span><span class="ds">이름 속 글자를 다른 글자로 바꿉니다</span></button>
+        <div class="panel" id="panel-replace">
+          <div class="two"><input class="field" id="findText" placeholder="찾을 텍스트" oninput="recompute()">
+            <input class="field" id="replaceText" placeholder="바꿀 텍스트" oninput="recompute()"></div>
+          <div class="row" style="margin-top:10px"><label class="opt"><input type="checkbox" id="useRegex" onchange="recompute()"> 정규식 사용</label></div>
+        </div>
+      </div>
+
+      <div class="rule">
+        <button class="rulehead" data-rule="clean" onclick="toggleRule(this)"><span class="sw"></span><span class="nm">자동 정리</span><span class="ds">공백과 특수문자를 다듬습니다</span></button>
+        <div class="panel" id="panel-clean"><div class="row">
+          <label class="opt"><input type="checkbox" id="cleanSpaces" checked onchange="recompute()"> 연속 공백 정리</label>
+          <label class="opt"><input type="checkbox" id="cleanSpecial" onchange="recompute()"> 특수문자 제거</label>
+          <label class="opt"><input type="checkbox" id="cleanUnderscore" onchange="recompute()"> 공백을 밑줄(_)로</label>
+        </div></div>
+      </div>
+
+      <div class="rule">
+        <button class="rulehead" data-rule="case" onclick="toggleRule(this)"><span class="sw"></span><span class="nm">영문 대소문자</span><span class="ds">영문 글자를 소문자나 대문자로 맞춥니다</span></button>
+        <div class="panel" id="panel-case">
+          <div class="row"><select class="field" id="caseMode" onchange="recompute()">
+            <option value="lower">소문자로</option><option value="upper">대문자로</option><option value="title">단어 첫 글자만 대문자</option></select></div>
+          <div class="row"><label class="opt"><input type="checkbox" id="extLower" checked onchange="recompute()"> 확장자는 항상 소문자</label></div>
+        </div>
+      </div>
+
+      <div class="rule">
+        <button class="rulehead" data-rule="affix" onclick="toggleRule(this)"><span class="sw"></span><span class="nm">접두사 / 접미사</span><span class="ds">모든 이름의 앞이나 뒤에 같은 글자를 붙입니다</span></button>
+        <div class="panel" id="panel-affix"><div class="two">
+          <input class="field" id="prefix" placeholder="이름 앞에" oninput="recompute()">
+          <input class="field" id="suffix" placeholder="이름 뒤에" oninput="recompute()"></div></div>
+      </div>
+
+      <div class="rule">
+        <button class="rulehead" data-rule="pertext" onclick="toggleRule(this)"><span class="sw"></span><span class="nm">파일별 텍스트</span><span class="ds">파일마다 다른 글자를 붙입니다</span></button>
+        <div class="panel" id="panel-pertext">
+          <span class="seg" data-for="perTextPos"><button data-v="front">이름 앞에</button><button data-v="back">이름 뒤에</button></span>
+          <select id="perTextPos" onchange="recompute()"><option value="front">이름 앞에</option><option value="back">이름 뒤에</option></select>
+          <p class="hint" style="margin-top:10px">오른쪽 표의 <b>붙일 텍스트</b> 칸에 적으세요. 엑셀에서 여러 줄을 붙여넣을 수 있고, 칸 모서리의 ■ 를 끌면 같은 값이 채워집니다. <b>방향키</b>로 칸을 옮기고 <b>F2</b>로 고칩니다.</p>
+        </div>
+      </div>
+
+      <div class="rule">
+        <button class="rulehead" data-rule="date" onclick="toggleRule(this)"><span class="sw"></span><span class="nm">날짜 붙이기</span><span class="ds">오늘 날짜나 파일 수정일을 붙입니다</span></button>
+        <div class="panel" id="panel-date">
+          <div class="two"><select class="field" id="dateSource" onchange="recompute()">
+              <option value="today">오늘 날짜</option><option value="mtime">파일 수정일</option></select>
+            <select class="field" id="dateFormat" onchange="recompute()">
+              <option>YYYYMMDD</option><option>YYYY-MM-DD</option><option>YYMMDD</option><option>YYYY.MM.DD</option></select></div>
+          <div style="margin-top:10px"><span class="seg" data-for="datePos"><button data-v="front">이름 앞에</button><button data-v="back">이름 뒤에</button></span>
+          <select id="datePos" onchange="recompute()"><option value="front">앞에</option><option value="back">뒤에</option></select></div>
+        </div>
+      </div>
+
+      <div class="rule">
+        <button class="rulehead" data-rule="seq" onclick="toggleRule(this)"><span class="sw"></span><span class="nm">순번 매기기</span><span class="ds">오른쪽 표에 보이는 순서대로 번호를 붙입니다</span></button>
+        <div class="panel" id="panel-seq">
+          <div class="two"><div><label class="lab" for="seqStart">시작 번호</label>
+            <input class="field" id="seqStart" type="number" value="1" min="0" oninput="recompute()"></div>
+            <div><label class="lab" for="seqPad">자릿수 (앞에 0 채우기)</label>
+            <input class="field" id="seqPad" type="number" value="2" min="1" max="6" oninput="recompute()"></div></div>
+          <p class="hint" id="seqPadEx" style="margin:8px 0 10px"></p>
+          <span class="seg" data-for="seqPos"><button data-v="front">이름 앞에</button><button data-v="back">이름 뒤에</button></span>
+          <select id="seqPos" onchange="recompute()"><option value="front">앞에</option><option value="back">뒤에</option></select>
+        </div>
       </div>
     </div>
-    <div class="panel" id="panel-clean">
-      <h3>자동 정리</h3>
-      <div class="row">
-        <label class="opt"><input type="checkbox" id="cleanSpaces" checked onchange="recompute()"> 연속 공백 정리</label>
-        <label class="opt"><input type="checkbox" id="cleanSpecial" onchange="recompute()"> 특수문자 제거</label>
-        <label class="opt"><input type="checkbox" id="cleanUnderscore" onchange="recompute()"> 공백 → 밑줄(_)</label>
-      </div>
-    </div>
-    <div class="panel" id="panel-affix">
-      <h3>접두사 / 접미사</h3>
-      <div class="row">
-        <input class="field" id="prefix" placeholder="이름 앞에 붙일 텍스트" oninput="recompute()">
-        <input class="field" id="suffix" placeholder="이름 뒤에 붙일 텍스트" oninput="recompute()">
-      </div>
-    </div>
-    <div class="panel" id="panel-pertext">
-      <h3>파일별 텍스트</h3>
-      <div class="row">
-        <select class="field" id="perTextPos" onchange="recompute()">
-          <option value="front">이름 앞에</option><option value="back">이름 뒤에</option>
-        </select>
-        <span class="hint">아래 미리보기의 <b>‘붙일 텍스트’</b> 칸에 파일마다 입력하세요. 칸 오른쪽 아래 ■ 손잡이를 아래로 드래그하면 같은 값이 연속으로 채워집니다. 복사·붙여넣기(여러 줄 붙여넣기 포함)도 됩니다. <b>방향키</b>로 칸 사이를 옮기고 <b>F2</b>로 고쳐 쓸 수 있습니다.</span>
-      </div>
-    </div>
-    <div class="panel" id="panel-date">
-      <h3>날짜 붙이기</h3>
-      <div class="row">
-        <select class="field" id="dateSource" onchange="recompute()">
-          <option value="today">오늘 날짜</option><option value="mtime">파일 수정일</option>
-        </select>
-        <select class="field" id="dateFormat" onchange="recompute()">
-          <option>YYYYMMDD</option><option>YYYY-MM-DD</option><option>YYMMDD</option><option>YYYY.MM.DD</option>
-        </select>
-        <select class="field" id="datePos" onchange="recompute()">
-          <option value="front">앞에</option><option value="back">뒤에</option>
-        </select>
-      </div>
-    </div>
-    <div class="panel" id="panel-seq">
-      <h3>순번 매기기</h3>
-      <div class="row">
-        <input class="field narrow" id="seqStart" type="number" value="1" min="0" oninput="recompute()">
-        <span class="hint">시작 번호</span>
-        <input class="field narrow" id="seqPad" type="number" value="2" min="1" max="6" oninput="recompute()">
-        <span class="hint">자릿수 (앞에 0 채우기)</span>
-        <span class="hint" id="seqPadEx"></span>
-        <select class="field" id="seqPos" onchange="recompute()">
-          <option value="front">앞에</option><option value="back">뒤에</option>
-        </select>
-      </div>
-    </div>
-    <div class="panel" id="panel-case">
-      <h3>대소문자 (영문)</h3>
-      <div class="row">
-        <select class="field" id="caseMode" onchange="recompute()">
-          <option value="lower">소문자로</option><option value="upper">대문자로</option>
-          <option value="title">단어 첫 글자만 대문자</option>
-        </select>
-        <label class="opt"><input type="checkbox" id="extLower" checked onchange="recompute()"> 확장자는 항상 소문자</label>
-      </div>
-    </div>
+    <p class="hint" style="padding:10px 4px 0">여러 규칙을 켜면 위에서 아래 순서로 적용됩니다.</p>
   </section>
 
-  <!-- ===== 폴더 정리 탭 ===== -->
+  <!-- ===== 폴더 정리 ===== -->
   <section id="tab-organize" style="display:none">
-    <div class="section-head"><h2>Organize</h2><span class="count">선택한 방식의 하위 폴더로 파일을 이동합니다</span></div>
+    <div class="section-head"><h2>무엇을 기준으로 나눌까요?</h2></div>
     <div class="chips" id="orgChips">
-      <button class="chip active" data-org="category" onclick="pickOrg(this)">카테고리별</button>
+      <button class="chip active" data-org="category" onclick="pickOrg(this)">종류별</button>
       <button class="chip" data-org="ext" onclick="pickOrg(this)">확장자별</button>
-      <button class="chip" data-org="month" onclick="pickOrg(this)">날짜별 (년-월)</button>
-      <button class="chip" data-org="day" onclick="pickOrg(this)">날짜별 (년-월-일)</button>
-      <button class="chip" data-org="keyword" onclick="pickOrg(this)">키워드별</button>
+      <button class="chip" data-org="month" onclick="pickOrg(this)">수정한 달별</button>
+      <button class="chip" data-org="day" onclick="pickOrg(this)">수정한 날짜별</button>
+      <button class="chip" data-org="keyword" onclick="pickOrg(this)">이름 속 키워드별</button>
     </div>
-
-    <div id="kwBox" style="display:none;margin-top:18px">
-      <p class="hint" style="margin-bottom:10px">입력한 <b>키워드가 파일명에 포함된 파일</b>끼리 그 키워드 이름의 폴더로 모읍니다.
-        (여러 키워드에 해당하면 위쪽 키워드가 우선)
-        <b>방향키</b>로 칸 사이를 옮기고 <b>F2</b>로 고쳐 쓸 수 있습니다.</p>
+    <div id="kwBox" style="display:none">
+      <p class="hint" style="margin-bottom:10px">이름에 키워드가 들어간 파일을 그 키워드 이름의 폴더로 모읍니다. 여러 개에 해당하면 위쪽 키워드가 우선합니다.</p>
       <div id="kwFields"></div>
-      <button class="btn btn-secondary btn-sm" id="kwAdd"
-              onmousedown="startKwDrag(event)" title="클릭하면 1개 추가 · 누른 채로 아래로 드래그하면 여러 개 추가">＋ 키워드 추가</button>
-      <span class="hint" id="kwAddHint" style="margin-left:10px"></span>
+      <button class="btn btn-secondary btn-sm" id="kwAdd" onmousedown="startKwDrag(event)"
+              title="클릭하면 1개 추가 · 누른 채로 아래로 끌면 여러 개 추가">키워드 추가</button>
+      <span class="hint" id="kwAddHint" style="margin-left:8px"></span>
     </div>
-
-    <p class="hint" id="orgHint" style="margin-top:18px">카테고리별: 문서 / 엑셀·데이터 / 이미지 / 영상 / 압축 등으로 자동 분류 · 이동도 실행 취소로 원위치됩니다.</p>
-
-    <div id="orgTreeWrap">
-      <div class="section-head"><h2>폴더 구조 미리보기</h2><span class="count" id="orgTreeInfo"></span></div>
-      <div id="orgTree" class="tree"><div class="empty">폴더를 선택하면 생성될 폴더 구조가 표시됩니다.</div></div>
-    </div>
+    <p class="hint" id="orgHint" style="margin-top:14px">문서, 엑셀·데이터, 이미지, 영상, 압축 같은 종류별 폴더로 옮깁니다. 옮긴 뒤에도 실행 취소로 되돌릴 수 있습니다.</p>
   </section>
 
-  <!-- ===== 폴더 만들기 탭 ===== -->
+  <!-- ===== 폴더 만들기 ===== -->
   <section id="tab-make" style="display:none">
-    <div class="section-head"><h2>Make Folders</h2><span class="count">선택한 폴더 안에 새 폴더를 한 번에 만듭니다 — 이미 있는 폴더는 건드리지 않습니다</span></div>
+    <div class="section-head"><h2>어떻게 만들까요?</h2></div>
     <div class="chips" id="mkChips">
-      <button class="chip active" data-mk="list" onclick="pickMk(this)">목록으로 만들기</button>
-      <button class="chip" data-mk="number" onclick="pickMk(this)">번호로 만들기</button>
-      <button class="chip" data-mk="date" onclick="pickMk(this)">날짜로 만들기</button>
-      <button class="chip" data-mk="combo" onclick="pickMk(this)">조합으로 만들기 (A × B)</button>
-      <button class="chip" data-mk="fromfiles" onclick="pickMk(this)">파일 이름으로 만들기</button>
+      <button class="chip active" data-mk="list" onclick="pickMk(this)">목록으로</button>
+      <button class="chip" data-mk="number" onclick="pickMk(this)">번호로</button>
+      <button class="chip" data-mk="date" onclick="pickMk(this)">날짜로</button>
+      <button class="chip" data-mk="combo" onclick="pickMk(this)">두 목록 조합 (A × B)</button>
+      <button class="chip" data-mk="fromfiles" onclick="pickMk(this)">파일 이름으로</button>
     </div>
 
     <div class="mkpanel show" id="mk-list">
-      <h3>목록으로 만들기 — 한 줄에 폴더 이름 하나씩</h3>
-      <p class="hint" style="margin-bottom:10px">엑셀에서 이름이 적힌 열을 복사해 그대로 붙여넣어도 됩니다.
-        <b>/</b> 를 쓰면 하위 폴더까지 한 번에 만들어집니다. (예: <b>2026/01월</b>)</p>
+      <label class="lab" for="mkList">폴더 이름을 한 줄에 하나씩</label>
       <textarea class="area" id="mkList" placeholder="1_기획&#10;2_디자인&#10;3_개발" oninput="renderMake()"></textarea>
       <div class="mk-actions">
-        <button class="btn btn-secondary btn-sm" onclick="mkSample()">예시로 채우기</button>
-        <button class="btn btn-secondary btn-sm" onclick="mkDedup()">중복 줄 정리</button>
         <button class="btn btn-secondary btn-sm" onclick="mkFromClipboard()">붙여넣기</button>
-        <button class="btn btn-secondary btn-sm" onclick="$('mkList').value='';renderMake()">비우기</button>
+        <button class="btn btn-secondary btn-sm" onclick="mkDedup()">중복 줄 정리</button>
+        <button class="btn btn-secondary btn-sm" onclick="mkSample()">예시로 채우기</button>
+        <button class="btn btn-secondary btn-sm" onclick="$('mkList').value='';renderMake();scheduleSave()">비우기</button>
       </div>
+      <p class="hint" style="margin-top:10px">엑셀 열을 그대로 붙여넣어도 됩니다. <b>2026/01월</b> 처럼 / 를 쓰면 하위 폴더까지 만듭니다.</p>
     </div>
 
     <div class="mkpanel" id="mk-number">
-      <h3>번호로 만들기 — 같은 이름 + 일련번호</h3>
-      <div class="row">
-        <input class="field" id="mkNumBase" placeholder="앞에 붙일 이름 (예: 사진_)" oninput="renderMake()">
-        <input class="field" id="mkNumTail" placeholder="뒤에 붙일 이름 (선택)" oninput="renderMake()">
-      </div>
-      <div class="row" style="margin-top:12px">
-        <span class="hint">시작 번호</span>
-        <input class="field narrow" id="mkNumStart" type="number" value="1" min="0" oninput="renderMake()">
-        <span class="hint">자릿수</span>
-        <input class="field narrow" id="mkNumPad" type="number" value="2" min="1" max="6" oninput="renderMake()">
-        <span class="hint">개수</span>
-        <input class="field narrow" id="mkNumCount" type="number" value="10" min="1" max="500" oninput="renderMake()">
-        <span class="hint">한 번에 최대 500개까지 만들 수 있습니다.</span>
-      </div>
+      <div class="two"><div><label class="lab" for="mkNumBase">앞에 붙일 이름</label><input class="field" id="mkNumBase" placeholder="예: 사진_" oninput="renderMake()"></div>
+        <div><label class="lab" for="mkNumTail">뒤에 붙일 이름</label><input class="field" id="mkNumTail" placeholder="비워도 됩니다" oninput="renderMake()"></div></div>
+      <div class="two" style="grid-template-columns:1fr 1fr 1fr"><div><label class="lab" for="mkNumStart">시작 번호</label><input class="field" id="mkNumStart" type="number" value="1" min="0" oninput="renderMake()"></div>
+        <div><label class="lab" for="mkNumPad">자릿수</label><input class="field" id="mkNumPad" type="number" value="2" min="1" max="6" oninput="renderMake()"></div>
+        <div><label class="lab" for="mkNumCount">개수 (최대 500)</label><input class="field" id="mkNumCount" type="number" value="10" min="1" max="500" oninput="renderMake()"></div></div>
     </div>
 
     <div class="mkpanel" id="mk-date">
-      <h3>날짜로 만들기 — 기간을 정하면 날짜 폴더가 쭉 만들어집니다</h3>
-      <div class="row">
-        <span class="hint">시작</span><input class="field" id="mkDateFrom" type="date" onchange="renderMake()">
-        <span class="hint">종료</span><input class="field" id="mkDateTo" type="date" onchange="renderMake()">
-        <select class="field" id="mkDateUnit" onchange="renderMake()">
-          <option value="day">하루마다</option><option value="week">일주일마다</option>
-          <option value="month" selected>한 달마다</option>
-        </select>
-      </div>
-      <div class="row" style="margin-top:12px">
-        <span class="hint">형식</span>
-        <select class="field" id="mkDateFmt" onchange="renderMake()">
-          <option value="YYYY-MM">2026-01</option>
-          <option value="YYYY년 MM월">2026년 01월</option>
-          <option value="YYYY-MM-DD">2026-01-05</option>
-          <option value="YYYYMMDD">20260105</option>
-          <option value="MM월">01월</option>
-        </select>
-        <input class="field" id="mkDatePre" placeholder="앞에 붙일 이름 (선택)" oninput="renderMake()">
-      </div>
+      <div class="two"><div><label class="lab" for="mkDateFrom">시작</label><input class="field" id="mkDateFrom" type="date" onchange="renderMake()"></div>
+        <div><label class="lab" for="mkDateTo">종료</label><input class="field" id="mkDateTo" type="date" onchange="renderMake()"></div></div>
+      <div class="two"><div><label class="lab" for="mkDateUnit">간격</label><select class="field" id="mkDateUnit" onchange="renderMake()">
+          <option value="day">하루마다</option><option value="week">일주일마다</option><option value="month" selected>한 달마다</option></select></div>
+        <div><label class="lab" for="mkDateFmt">형식</label><select class="field" id="mkDateFmt" onchange="renderMake()">
+          <option value="YYYY-MM">2026-01</option><option value="YYYY년 MM월">2026년 01월</option>
+          <option value="YYYY-MM-DD">2026-01-05</option><option value="YYYYMMDD">20260105</option><option value="MM월">01월</option></select></div></div>
+      <div class="fld"><label class="lab" for="mkDatePre">앞에 붙일 이름</label><input class="field" id="mkDatePre" placeholder="비워도 됩니다" oninput="renderMake()"></div>
     </div>
 
     <div class="mkpanel" id="mk-combo">
-      <h3>조합으로 만들기 — A 목록 × B 목록</h3>
-      <p class="hint" style="margin-bottom:12px">예) A에 <b>영업팀·관리팀</b>, B에 <b>1월·2월</b> 을 넣으면 4개 조합이 만들어집니다.</p>
-      <div class="mk-two">
-        <div class="col"><span class="lbl">A 목록 (한 줄에 하나)</span>
-          <textarea class="area half" id="mkComboA" placeholder="영업팀&#10;관리팀" oninput="renderMake()"></textarea></div>
-        <div class="col"><span class="lbl">B 목록 (한 줄에 하나)</span>
-          <textarea class="area half" id="mkComboB" placeholder="1월&#10;2월" oninput="renderMake()"></textarea></div>
-      </div>
-      <div class="row" style="margin-top:12px">
-        <select class="field" id="mkComboMode" onchange="renderMake()">
-          <option value="nested">A 폴더 안에 B 폴더 (영업팀/1월)</option>
-          <option value="flat">한 폴더 이름으로 합치기 (영업팀_1월)</option>
-        </select>
-        <span class="hint">이어붙일 기호</span>
-        <input class="field narrow" id="mkComboSep" value="_" oninput="renderMake()">
-      </div>
+      <div class="two"><div><label class="lab" for="mkComboA">A 목록 (한 줄에 하나)</label><textarea class="area" id="mkComboA" placeholder="영업팀&#10;관리팀" oninput="renderMake()"></textarea></div>
+        <div><label class="lab" for="mkComboB">B 목록 (한 줄에 하나)</label><textarea class="area" id="mkComboB" placeholder="1월&#10;2월" oninput="renderMake()"></textarea></div></div>
+      <div class="fld" style="margin-top:12px"><label class="lab" for="mkComboMode">합치는 방법</label><select class="field" id="mkComboMode" onchange="renderMake()">
+        <option value="nested">A 폴더 안에 B 폴더 (영업팀/1월)</option><option value="flat">한 이름으로 합치기 (영업팀_1월)</option></select></div>
+      <div class="fld"><label class="lab" for="mkComboSep">이어붙일 기호 (한 이름으로 합칠 때)</label><input class="field" id="mkComboSep" value="_" oninput="renderMake()"></div>
     </div>
 
     <div class="mkpanel" id="mk-fromfiles">
-      <h3>파일 이름으로 만들기 — 폴더 안 파일 이름을 그대로 폴더로</h3>
-      <p class="hint" style="margin-bottom:12px">상단에서 폴더를 먼저 선택하세요. 파일이 많을 때 <b>같은 이름 규칙끼리 묶어</b> 폴더를 만들고, 원하면 파일을 그 안으로 옮겨줍니다.</p>
-      <div class="row">
-        <span class="hint">폴더 이름 기준</span>
-        <select class="field" id="mkFfMode" onchange="renderMake()">
-          <option value="whole">파일 이름 전체 (확장자 제외)</option>
-          <option value="delim">기호 앞부분까지</option>
-          <option value="firstN">앞에서 N글자</option>
-        </select>
-        <input class="field narrow" id="mkFfDelim" value="_" oninput="renderMake()" title="기호 앞부분까지 기준일 때 사용">
-        <input class="field narrow" id="mkFfN" type="number" value="4" min="1" max="40" oninput="renderMake()" title="앞에서 N글자 기준일 때 사용">
-      </div>
-      <div class="row" style="margin-top:12px">
-        <label class="opt"><input type="checkbox" id="mkFfMove" onchange="renderMake()"> 만든 폴더로 파일도 함께 옮기기</label>
-        <span class="hint">옮긴 파일도 <b>실행 취소</b>로 한 번에 원위치됩니다.</span>
-      </div>
+      <div class="fld"><label class="lab" for="mkFfMode">폴더 이름으로 쓸 부분</label><select class="field" id="mkFfMode" onchange="renderMake()">
+        <option value="whole">파일 이름 전체 (확장자 제외)</option><option value="delim">기호 앞부분까지</option><option value="firstN">앞에서 N글자</option></select></div>
+      <div class="two"><div><label class="lab" for="mkFfDelim">기호</label><input class="field" id="mkFfDelim" value="_" oninput="renderMake()"></div>
+        <div><label class="lab" for="mkFfN">글자 수</label><input class="field" id="mkFfN" type="number" value="4" min="1" max="40" oninput="renderMake()"></div></div>
+      <div class="row" style="margin-top:12px"><label class="opt"><input type="checkbox" id="mkFfMove" onchange="renderMake()"> 만든 폴더로 파일도 함께 옮기기</label></div>
     </div>
 
     <div id="mkCommon">
-      <h3 style="font-size:16px;font-weight:500;margin-bottom:12px">공통 옵션</h3>
-      <div class="row">
-        <span class="hint">상위 폴더</span>
-        <input class="field" id="mkParent" placeholder="예: 2026년_자료 (비우면 선택한 폴더 바로 아래)" oninput="renderMake()" style="width:320px">
-      </div>
-      <div class="row" style="margin-top:12px;align-items:flex-start">
-        <span class="hint" style="margin-top:10px">하위 폴더 공통 생성</span>
-        <input class="field" id="mkSubs" placeholder="예: 01_원본, 02_작업, 03_완료 (쉼표로 구분)" oninput="renderMake()" style="width:420px">
-      </div>
-      <p class="hint" style="margin-top:10px">만들어지는 모든 폴더 안에 같은 하위 폴더를 함께 만들어 둡니다. 필요 없으면 비워 두세요.</p>
-    </div>
-
-    <div id="mkTreeWrap">
-      <div class="section-head"><h2>만들어질 폴더 미리보기</h2><span class="count" id="mkInfo"></span></div>
-      <div id="mkTree" class="tree"><div class="empty">위에서 폴더 이름을 입력하면 만들어질 구조가 표시됩니다.</div></div>
+      <div class="fld"><label class="lab" for="mkParent">상위 폴더</label>
+        <input class="field" id="mkParent" placeholder="비우면 선택한 폴더 바로 아래에 만듭니다" oninput="renderMake()"></div>
+      <div class="fld"><label class="lab" for="mkSubs">모든 폴더 안에 함께 만들 하위 폴더</label>
+        <input class="field" id="mkSubs" placeholder="예: 01_원본, 02_작업, 03_완료" oninput="renderMake()"></div>
     </div>
   </section>
 
-  <!-- ===== PDF · 변환 탭 ===== -->
-  <section id="tab-dirs" style="display:none">
-    <div class="section-head"><h2>폴더 목록</h2><span class="count">폴더 이름 복사 · 한꺼번에 이름 바꾸기</span></div>
-    <p class="hint dirlead">선택한 폴더 <b>바로 안</b>의 폴더를 모두 보여줍니다. 줄을 누르면 선택되고(Shift 로 범위 선택),
-      오른쪽 칸에서 이름을 바로 고칠 수 있습니다.<br>
-      <b>한꺼번에 바꾸는 법</b> — <b>전체 복사</b> → 엑셀에서 고치기 → 고친 목록을 오른쪽 <b>첫 칸에 붙여넣기</b> → <b>Ctrl+Enter</b>.
-      엑셀에서 <b>기존 이름 | 새 이름</b> 두 칸을 함께 붙여넣으면 순서가 달라도 이름끼리 맞춰 들어갑니다.</p>
-
-    <div class="dirbar">
-      <input class="field" id="dirFilter" placeholder="키워드로 거르기 — 쉼표로 여러 개 (예: 2024, 보고서)" oninput="onDirFilter()">
-      <select class="field" id="dirFilterMode" onchange="onDirFilter()">
-        <option value="in">키워드가 들어간 폴더만</option>
-        <option value="out">키워드가 들어간 폴더 빼고</option>
-      </select>
-      <span class="hint" id="dirInfo"></span>
-    </div>
-    <div class="dirbar">
-      <button class="btn btn-secondary btn-sm" id="dirCopySel" onclick="copyDirs('sel')" disabled>선택한 폴더 복사</button>
-      <button class="btn btn-secondary btn-sm" id="dirCopyAll" onclick="copyDirs('view')" disabled>전체 복사</button>
-      <label class="opt"><input type="checkbox" id="dirFullPath"> 전체 경로로 복사</label>
-      <span class="hint">복사하면 한 줄에 폴더 하나씩 들어갑니다 · 단축키 Ctrl+C (선택이 없으면 보이는 목록 전체)</span>
-    </div>
-
-    <div class="dirhead">
-      <label title="보이는 폴더 모두 선택"><input type="checkbox" class="dirchk" id="dirAll" onchange="dirToggleAll(this.checked)"></label>
-      <span>현재 폴더명</span><span>새 이름 — 바꿀 것만 고치세요 (Enter 아래로 · Esc 되돌리기)</span><span></span><span></span>
-    </div>
-    <div id="dirRows"><div class="empty">상단의 <b>폴더 선택</b>으로 폴더를 지정하세요.</div></div>
-
-    <div class="dirbar">
-      <span class="hint">찾아 바꾸기</span>
-      <input class="field" id="dirFind" placeholder="찾을 글자" onkeydown="if(event.key==='Enter'){event.preventDefault();dirReplaceAll();}">
-      <input class="field" id="dirRepl" placeholder="바꿀 글자" onkeydown="if(event.key==='Enter'){event.preventDefault();dirReplaceAll();}">
-      <button class="btn btn-secondary btn-sm" onclick="dirReplaceAll()">새 이름에 적용</button>
-      <span class="hint">선택한 폴더에만 (선택이 없으면 보이는 폴더 전체)</span>
-      <button class="btn btn-secondary btn-sm" style="margin-left:auto" onclick="dirResetAll()">입력 모두 되돌리기</button>
-    </div>
-  </section>
-
+  <!-- ===== PDF · 변환 ===== -->
   <section id="tab-pdf" style="display:none">
-    <div class="section-head"><h2>PDF · 변환</h2><span class="count">작업을 고르고, 아래 목록에서 파일을 선택하세요</span></div>
-    <div class="chips" id="pdfOps">
-      <button class="chip active" data-op="merge" onclick="pickPdfOp(this)">PDF 병합</button>
-      <button class="chip" data-op="split" onclick="pickPdfOp(this)">PDF 분할</button>
-      <button class="chip" data-op="img2pdf" onclick="pickPdfOp(this)">이미지 → PDF</button>
-      <button class="chip" data-op="pdf2img" onclick="pickPdfOp(this)">PDF → 이미지</button>
-      <button class="chip" data-op="img2img" onclick="pickPdfOp(this)">이미지 형식 변환</button>
-      <button class="chip" data-op="compress" onclick="pickPdfOp(this)">PDF 용량 줄이기</button>
-      <button class="chip" data-op="excel2pdf" onclick="pickPdfOp(this)">엑셀 → PDF</button>
-      <button class="chip" data-op="hwp2pdf" onclick="pickPdfOp(this)">한글 → PDF</button>
-      <button class="chip" data-op="word2pdf" onclick="pickPdfOp(this)">워드 → PDF</button>
-      <button class="chip" data-op="xlsmerge" onclick="pickPdfOp(this)">엑셀 시트 합치기</button>
-      <button class="chip" data-op="xlsappend" onclick="pickPdfOp(this)">엑셀 행 통합</button>
+    <div id="pdfOps">
+      <div class="oplabel">PDF</div>
+      <div class="chips">
+        <button class="chip active" data-op="merge" onclick="pickPdfOp(this)">PDF 병합</button>
+        <button class="chip" data-op="split" onclick="pickPdfOp(this)">PDF 분할 · 페이지 삭제</button>
+        <button class="chip" data-op="compress" onclick="pickPdfOp(this)">PDF 용량 줄이기</button>
+        <button class="chip" data-op="pdf2img" onclick="pickPdfOp(this)">PDF → 이미지</button>
+      </div>
+      <div class="oplabel">문서 → PDF</div>
+      <div class="chips" style="grid-template-columns:1fr 1fr 1fr">
+        <button class="chip" data-op="hwp2pdf" onclick="pickPdfOp(this)">한글 → PDF</button>
+        <button class="chip" data-op="word2pdf" onclick="pickPdfOp(this)">워드 → PDF</button>
+        <button class="chip" data-op="excel2pdf" onclick="pickPdfOp(this)">엑셀 → PDF</button>
+      </div>
+      <div class="oplabel">이미지</div>
+      <div class="chips">
+        <button class="chip" data-op="img2pdf" onclick="pickPdfOp(this)">이미지 → PDF</button>
+        <button class="chip" data-op="img2img" onclick="pickPdfOp(this)">이미지 형식 변환</button>
+      </div>
+      <div class="oplabel">엑셀 합치기</div>
+      <div class="chips">
+        <button class="chip" data-op="xlsmerge" onclick="pickPdfOp(this)">시트 합치기</button>
+        <button class="chip" data-op="xlsappend" onclick="pickPdfOp(this)">행 통합</button>
+      </div>
     </div>
-
     <div id="pdfOptions"></div>
-
-    <div class="pdf-listhead">
-      <span class="prev-tools" id="pdfAllWrap">
-        <button class="btn btn-secondary btn-sm" onclick="pdfSelectAll()">전체 선택</button>
-        <button class="btn btn-secondary btn-sm" onclick="pdfDeselectAll()">전체 해제</button>
-      </span>
-      <span class="hint" id="pdfListInfo"></span>
-    </div>
-    <div id="pdfList"><div class="empty">상단의 <b>폴더 선택</b>으로 폴더를 지정하세요.</div></div>
-
-    <div class="pdf-actions">
-      <button class="btn btn-primary" id="pdfRun" onclick="runPdfOp()" disabled>실행</button>
-      <span id="pdfResult"></span>
-    </div>
   </section>
-
-  <!-- ===== 미리보기 ===== -->
-  <section id="previewSection">
-    <div class="section-head"><h2>Preview</h2>
-      <span class="prev-tools">
-        <button class="btn btn-secondary btn-sm" onclick="selectAll()">전체 선택</button>
-        <button class="btn btn-secondary btn-sm" onclick="deselectAll()">전체 해제</button>
-        <span class="count" id="previewCount"></span>
-      </span>
-    </div>
-    <div class="prev-hint">행을 클릭하면 포함/제외가 전환됩니다 · 행 위를 드래그하면 연속된 파일을 한 번에 선택/해제할 수 있습니다 · 왼쪽 <b>⠿</b> 손잡이를 잡고 드래그하면 순서를 바꿀 수 있습니다(순번 매기기에 반영).</div>
-    <div class="thead"><span style="margin-left:6px">포함</span><span>현재 이름</span><span class="col-text">붙일 텍스트</span><span>변경 후</span><span>상태</span></div>
-    <div id="rows"><div class="empty">폴더를 선택하면 파일 목록이 표시됩니다. 행을 클릭하면 제외/포함이 전환됩니다.</div></div>
-  </section>
-  <details id="histBox">
-    <summary>최근 작업 이력 (이 컴퓨터에만 저장됩니다 · 최대 30건)</summary>
-    <div id="histRows"></div>
-  </details>
-</main>
-
-<div class="actionbar">
-  <span class="status" id="statusBar">대기 중</span>
-  <button class="btn btn-secondary" id="btnOpen" onclick="openFolder()" disabled title="탐색기에서 이 폴더 열기">폴더 열기</button>
-  <button class="btn btn-secondary" id="btnUndo" onclick="doUndo()" disabled>실행 취소 (Ctrl+Z)</button>
-  <button class="btn btn-primary" id="btnRun" onclick="askExecute()" disabled>변경 실행 (Ctrl+Enter)</button>
 </div>
 
-<div class="scrim" id="scrim">
-  <div class="dialog">
+<main class="stage">
+  <div id="welcome"><div class="wbox">
+    <h1>작업할 폴더를 골라 주세요</h1>
+    <p>실행하기 전에는 어떤 파일도 바뀌지 않고, 이름 변경과 폴더 정리는 실행한 뒤에도 한 번에 되돌릴 수 있습니다.</p>
+    <button class="btn btn-primary btn-lg" onclick="pickFolder()">폴더 선택</button>
+    <div class="wrecent" id="wRecent"></div>
+  </div></div>
+
+  <section id="orgTreeWrap" style="display:none">
+    <div class="section-head"><h2>정리한 뒤 폴더 구조</h2><span class="count" id="orgTreeInfo"></span></div>
+    <div id="orgTree" class="tree"></div>
+  </section>
+
+  <section id="mkTreeWrap" style="display:none">
+    <div class="section-head"><h2>만들어질 폴더</h2><span class="count" id="mkInfo"></span></div>
+    <div id="mkTree" class="tree"></div>
+  </section>
+
+  <section id="previewSection">
+    <div class="section-head"><h2>미리보기</h2>
+      <span class="seg" id="viewSeg">
+        <button data-view="all" class="on" onclick="setView('all')">전체<i id="nAll"></i></button>
+        <button data-view="changed" onclick="setView('changed')">바뀌는 것<i id="nChanged"></i></button>
+        <button data-view="conflict" onclick="setView('conflict')">문제<i id="nConflict"></i></button></span>
+      <span class="prev-tools">
+        <select id="sortMode" onchange="onSortChange()" aria-label="정렬" title="순번은 이 순서대로 매겨집니다">
+          <option value="asc">이름순</option><option value="desc">이름 거꾸로</option>
+          <option value="old">오래된 것부터</option><option value="new">최근 것부터</option>
+          <option value="manual" hidden>직접 옮긴 순서</option></select>
+        <button class="btn btn-secondary btn-sm" onclick="selectAll()">전체 선택</button>
+        <button class="btn btn-secondary btn-sm" onclick="deselectAll()">전체 해제</button>
+      </span>
+    </div>
+    <div class="thead"><span title="줄을 누르면 제외하거나 다시 넣습니다. 줄 위를 끌면 여러 개를 한 번에 바꿉니다. ⠿ 를 끌면 순서가 바뀝니다.">포함</span><span>현재 이름</span><span class="col-text">붙일 텍스트</span><span>바뀔 이름</span><span>상태</span></div>
+    <div class="scroll"><div id="rows" data-view="all"></div><div class="viewempty empty">해당하는 항목이 없습니다.</div></div>
+  </section>
+
+  <section id="pdfStage" style="display:none">
+    <div class="section-head"><h2>파일 고르기</h2><span class="count" id="pdfListInfo"></span>
+      <span class="prev-tools" id="pdfAllWrap">
+        <button class="btn btn-secondary btn-sm" onclick="pdfSelectAll()">전체 선택</button>
+        <button class="btn btn-secondary btn-sm" onclick="pdfDeselectAll()">전체 해제</button></span>
+    </div>
+    <div id="pdfResult" role="status"></div>
+    <div id="pdfList" class="scroll"></div>
+  </section>
+
+  <!-- ===== 폴더 목록 ===== -->
+  <section id="tab-dirs" style="display:none">
+    <div class="section-head"><h2>폴더 목록</h2><span class="count" id="dirInfo"></span>
+      <span class="prev-tools">
+        <label class="opt"><input type="checkbox" id="dirFullPath"> 전체 경로로 복사</label>
+        <button class="btn btn-secondary btn-sm" id="dirCopySel" onclick="copyDirs('sel')" disabled>선택한 폴더 복사</button>
+        <button class="btn btn-secondary btn-sm" id="dirCopyAll" onclick="copyDirs('view')" disabled title="Ctrl+C">전체 복사</button></span>
+    </div>
+    <div class="dirbar">
+      <input class="field" id="dirFilter" placeholder="키워드로 거르기 (예: 2024, 보고서)" oninput="onDirFilter()">
+      <select class="field" id="dirFilterMode" onchange="onDirFilter()">
+        <option value="in">들어간 폴더만</option><option value="out">들어간 폴더 빼고</option></select>
+      <span class="sep"></span>
+      <input class="field" id="dirFind" placeholder="찾을 글자" onkeydown="if(event.key==='Enter'){event.preventDefault();dirReplaceAll();}">
+      <input class="field" id="dirRepl" placeholder="바꿀 글자" onkeydown="if(event.key==='Enter'){event.preventDefault();dirReplaceAll();}">
+      <button class="btn btn-secondary btn-sm" onclick="dirReplaceAll()" title="선택한 폴더에만 적용합니다. 선택이 없으면 보이는 폴더 전체에 적용합니다">새 이름에 적용</button>
+      <button class="link" style="margin-left:auto" onclick="dirResetAll()">입력 모두 되돌리기</button>
+    </div>
+    <details class="help" style="margin:0;padding:0 20px 10px"><summary>엑셀로 한꺼번에 바꾸는 방법</summary>
+      <p><b>전체 복사</b> → 엑셀에서 고치기 → 고친 목록을 <b>새 이름</b> 첫 칸에 붙여넣기 → <b>Ctrl+Enter</b>.
+        <b>기존 이름 | 새 이름</b> 두 칸을 함께 붙여넣으면 순서가 달라도 이름끼리 맞춰 들어갑니다.<br>
+        줄을 누르면 선택되고 <b>Shift</b> 로 범위를 고릅니다. 새 이름 칸에서 <b>Enter</b> 는 아래로, <b>Esc</b> 는 되돌리기입니다.</p></details>
+    <div class="dirhead">
+      <label title="보이는 폴더 모두 선택"><input type="checkbox" class="dirchk" id="dirAll" onchange="dirToggleAll(this.checked)"></label>
+      <span>현재 폴더 이름</span><span>새 이름</span><span></span><span></span>
+    </div>
+    <div id="dirRows" class="scroll"></div>
+  </section>
+</main>
+</div>
+
+<div class="actionbar">
+  <span class="status" id="statusBar" role="status"></span>
+  <button class="btn btn-secondary btn-lg" id="btnUndo" onclick="doUndo()" disabled>실행 취소<kbd>Ctrl+Z</kbd></button>
+  <button class="btn btn-primary btn-lg" id="btnRun" onclick="askExecute()" disabled></button>
+  <button class="btn btn-primary btn-lg" id="pdfRun" onclick="runPdfOp()" disabled></button>
+</div>
+
+<div class="toast" id="toast" role="status"><span id="toastMsg"></span><button id="toastAct"></button><button id="toastX" aria-label="닫기" onclick="hideToast()">닫기</button></div>
+
+<div class="scrim" id="scrim" onmousedown="if(event.target===this)$('dlgCancel').click()">
+  <div class="dialog" role="dialog" aria-modal="true" aria-labelledby="dlgTitle">
     <h3 id="dlgTitle"></h3>
     <p id="dlgBody"></p>
     <div class="row">
-      <button class="btn btn-secondary" id="dlgCancel" onclick="closeDialog()">취소</button>
-      <button class="btn btn-primary" id="dlgOk">실행</button>
+      <button class="btn btn-secondary btn-lg" id="dlgCancel" onclick="closeDialog()">취소</button>
+      <button class="btn btn-primary btn-lg" id="dlgOk">실행</button>
     </div>
   </div>
 </div>
-
-<footer>© 2026 FileForge — Windows Edition. 모든 변경은 실행 취소가 가능하며, 충돌이 감지된 파일은 자동으로 제외됩니다.</footer>
 
 <script>
 const INVALID = /[\\/:*?"<>|]/;
@@ -2446,7 +2547,7 @@ let state = {folder:"", files:[], allNames:[], dirs:[], tab:"rename", org:"categ
              pdfOp:"merge", pdfFiles:[], pdfFilesOrig:[], pdfSeq:{}, pdfSelected:new Set(), pdfRanges:{}, keywords:[], mapRules:[],
              mapFolders:[], mapScan:[],
              dirList:[], dirOthers:[], dirFolder:"", dirSel:new Set(), dirNew:{}, dirAnchor:null,
-             renameTarget:"files", loadedInclude:"", mkMode:"list", mkPlan:null};
+             renameTarget:"files", sortMode:"asc", filesOrig:[], loadedInclude:"", mkMode:"list", mkPlan:null};
 const $ = id => document.getElementById(id);
 
 // 서버(이 PC 의 FileForge)가 꺼졌거나 응답이 이상해도 화면이 멈추지 않도록, 실패를 늘 {error} 로 돌려준다.
@@ -2469,7 +2570,40 @@ function showConnLost(on){
 
 async function pickFolder(){
   const res = await api("/api/pick", {start: state.folder});
-  if(res.path){ state.folder = res.path; await reload(); }
+  if(res.error){ setStatus(res.error, true); return; }
+  if(res.path) await goFolder(res.path);
+}
+
+// 작업할 폴더를 바꾼다. 못 여는 주소면 이유를 알리고 하던 폴더를 그대로 둔다.
+async function goFolder(path){
+  let p = String(path || "").trim().replace(/^"+|"+$/g, "").trim();     // 탐색기 '경로로 복사'의 따옴표
+  if(!p) return;
+  if(/^[A-Za-z]:$/.test(p)) p += "\\";
+  if(!/^([A-Za-z]:[\\/]|[\\/]{2})/.test(p)){
+    setStatus("C:\\ 로 시작하는 전체 주소를 넣어 주세요.", true); return;
+  }
+  const prev = state.folder;
+  state.folder = p;
+  const err = await reload();
+  if(err){ state.folder = prev; syncFolderBar(); setStatus(err, true); }
+}
+function onPathKey(e){
+  if(e.key === "Escape"){ syncFolderBar(); e.target.blur(); return; }
+  if(e.key !== "Enter" || e.isComposing) return;
+  e.preventDefault(); e.stopPropagation();
+  const v = e.target.value; e.target.blur(); goFolder(v);
+}
+// 폴더 줄을 지금 상태에 맞춘다
+function syncFolderBar(){
+  const on = !!state.folder;
+  document.body.classList.toggle("nofolder", !on);
+  if(document.activeElement !== $("folderPath") || !on) $("folderPath").value = state.folder;
+  $("btnOpen").disabled = $("btnReload").disabled = !on;
+  if(!on){ $("heroPath").textContent = ""; renderWelcome(); }
+}
+function renderWelcome(){
+  const list = recentFolders(5);
+  $("wRecent").innerHTML = list.length ? "<h3>최근에 쓴 폴더</h3>" + recentRows(list) : "";
 }
 
 let reloadTimer;
@@ -2493,48 +2627,134 @@ async function reload(silent){
   const res = await api("/api/list",{folder:state.folder, exts, include});
   if(token !== listToken) return;            // 더 새 요청이 있으면 이 답은 버린다
   if(res.error){
-    if(silent){   // 시작할 때 되살린 폴더가 없어졌을 뿐이니 부드럽게 안내
-      state.folder = ""; $("btnOpen").disabled = true;
+    if(silent && res.error !== CONN_LOST){   // 시작할 때 되살린 폴더가 없어졌을 뿐이니 부드럽게 안내
+      state.folder = ""; syncFolderBar();
       setStatus("이전에 쓰던 폴더를 찾을 수 없습니다. 위쪽 <b>폴더 선택</b>으로 다시 지정해 주세요.", false, true);
     }else setStatus(res.error, true);
-    return;
+    return res.error;
   }
+  if(res.folder) state.folder = res.folder;
   res.files.forEach(f=>f.excluded=false);
   state.files = res.files; state.allNames = res.allNames; state.dirs = res.dirs || [];
+  state.filesOrig = res.files;
+  if(state.sortMode === "manual") state.sortMode = "asc";
+  sortFiles();
   // 파일별 텍스트는 다른 폴더로 옮겼을 때만 비운다. 예전에는 목록을 다시 읽을 때마다
   // (확장자 필터 입력, 탭 전환, 실행 뒤, '이어서 하기' 복원 직후) 입력한 내용이 모두 사라졌다.
   if(state.textFolder !== state.folder){ state.perText = {}; state.textFolder = state.folder; }
   state.loadedInclude = include;
-  document.body.classList.add("loaded");
-  $("heroTitle").innerHTML = "Forge Every File.";
   const nDir = state.files.filter(f=>f.isDir).length, nFile = state.files.length - nDir;
-  $("heroPath").textContent = state.folder + "  ·  "
-    + (include==="files" ? `파일 ${nFile}개` : `파일 ${nFile}개 · 폴더 ${nDir}개`);
-  $("btnOpen").disabled = false;
+  syncFolderBar();
+  $("heroPath").textContent = include==="files" ? `파일 ${nFile}개` : `파일 ${nFile}개 · 폴더 ${nDir}개`;
+  rememberFolder(state.folder);
+  renderExtChips();
   savePrefs();
   recompute();
   if(state.tab==="pdf") loadPdfFiles();
   if(state.tab==="dirs") await loadDirs();   // 폴더를 바꾸거나 되돌리기 뒤에도 목록을 새로 읽는다
 }
 
+// ----- 확장자 단추: 폴더에 있는 확장자를 세어 눌러서 고르게 한다 -----
+function extList(){
+  return $("extFilter").value.split(",").map(s=>s.trim().toLowerCase().replace(/^\./,"")).filter(Boolean);
+}
+function renderExtChips(){
+  const box = $("extChips");
+  if(state.renameTarget === "dirs" && state.tab === "rename"){ box.innerHTML = ""; return; }
+  const dirs = new Set(state.dirs), cnt = new Map();
+  state.allNames.forEach(n=>{
+    if(dirs.has(n)) return;
+    const i = n.lastIndexOf("."); if(i <= 0 || i === n.length - 1) return;
+    const x = n.slice(i + 1).toLowerCase(); cnt.set(x, (cnt.get(x) || 0) + 1);
+  });
+  const on = new Set(extList());
+  const list = [...cnt].sort((a,b)=>(on.has(b[0]) - on.has(a[0])) || b[1] - a[1]).slice(0, 12);
+  box.innerHTML = list.map(([x,n])=>`<button class="extchip${on.has(x) ? " on" : ""}" data-x="${escA(x)}" aria-pressed="${on.has(x)}">${esc(x)}<span>${n}</span></button>`).join("");
+}
+function toggleExt(x){
+  const cur = extList(), i = cur.indexOf(x);
+  if(i >= 0) cur.splice(i, 1); else cur.push(x);
+  $("extFilter").value = cur.join(", ");
+  reload();
+}
+
+// ----- 정렬: 순번은 표에 보이는 차례대로 붙으므로, 차례를 쉽게 바꿀 수 있어야 한다 -----
+function sortFiles(){
+  const m = state.sortMode, src = state.filesOrig;
+  if(m === "manual") return;
+  const byTime = d => (a,b)=>(b.isDir - a.isDir) || d * (a.mtime - b.mtime);
+  state.files = m === "desc" ? [...src.filter(f=>f.isDir).reverse(), ...src.filter(f=>!f.isDir).reverse()]
+              : m === "old" ? [...src].sort(byTime(1))
+              : m === "new" ? [...src].sort(byTime(-1)) : [...src];
+  $("sortMode").value = m;
+}
+function onSortChange(){ state.sortMode = $("sortMode").value; sortFiles(); savePrefs(); recompute(); }
+
+// ----- 미리보기 거르기: 전체 / 바뀌는 것 / 문제 -----
+function setView(v){
+  $("rows").dataset.view = v;
+  document.querySelectorAll("#viewSeg button").forEach(b=>b.classList.toggle("on", b.dataset.view === v));
+  syncViewSeg();
+}
+function syncViewSeg(){
+  const v = $("rows").dataset.view;
+  $("nAll").textContent = state.files.length || "";
+  $("nChanged").textContent = state.nApply || "";
+  $("nConflict").textContent = state.nConflict || "";
+  $("nConflict").parentElement.classList.toggle("warn", state.nConflict > 0);
+  $("rows").toggleAttribute("data-none", !(v === "changed" ? state.nApply : v === "conflict" ? state.nConflict : 1));
+}
+
+// ----- 단추형 선택칸: 뒤에 숨은 select 의 값을 바꾼다 -----
+function syncSegs(){
+  document.querySelectorAll(".seg[data-for]").forEach(g=>{
+    const v = $(g.dataset.for).value;
+    g.querySelectorAll("button").forEach(b=>{
+      b.classList.toggle("on", b.dataset.v === v); b.setAttribute("aria-pressed", b.dataset.v === v);
+    });
+  });
+}
+document.addEventListener("click", e=>{
+  const x = e.target.closest(".extchip"); if(x){ toggleExt(x.dataset.x); return; }
+  const b = e.target.closest(".seg[data-for] button"); if(!b) return;
+  const sel = $(b.parentElement.dataset.for);
+  sel.value = b.dataset.v; sel.dispatchEvent(new Event("change", {bubbles:true})); syncSegs();
+});
+
+// 실행 단추에는 무엇을 몇 개 하는지 적는다
+function setRunLabel(n){
+  const what = {rename:"이름 변경", organize:"폴더로 정리", make:"폴더 만들기", dirs:"폴더 이름 변경"}[state.tab] || "실행";
+  $("btnRun").innerHTML = (n ? `${n}개 ` : "") + what + "<kbd>Ctrl+Enter</kbd>";
+}
+function syncFilterRow(){
+  const on = state.tab==="rename" || state.tab==="organize" || (state.tab==="make" && state.mkMode==="fromfiles");
+  $("filterRow").style.display = on ? "" : "none";
+}
+
 async function switchTab(tab){
   state.tab = tab;
+  $("work").dataset.tab = tab;
   document.querySelectorAll(".nav-tab").forEach(b=>b.classList.toggle("active", b.dataset.tab===tab));
   $("tab-rename").style.display = tab==="rename" ? "" : "none";
   $("tab-organize").style.display = tab==="organize" ? "" : "none";
   $("tab-make").style.display = tab==="make" ? "" : "none";
   $("tab-pdf").style.display = tab==="pdf" ? "" : "none";
   $("tab-dirs").style.display = tab==="dirs" ? "" : "none";
-  $("previewSection").style.display = (tab==="pdf" || tab==="make" || tab==="dirs") ? "none" : "";
-  document.querySelector(".actionbar").style.display = tab==="pdf" ? "none" : "";
-  $("btnRun").textContent = tab==="organize" ? "정리 실행 (Ctrl+Enter)"
-                          : tab==="make" ? "폴더 만들기 (Ctrl+Enter)"
-                          : tab==="dirs" ? "이름 변경 (Ctrl+Enter)" : "변경 실행 (Ctrl+Enter)";
+  $("previewSection").style.display = (tab==="rename" || tab==="organize") ? "" : "none";
+  $("orgTreeWrap").style.display = tab==="organize" ? "" : "none";
+  $("mkTreeWrap").style.display = tab==="make" ? "" : "none";
+  $("pdfStage").style.display = tab==="pdf" ? "" : "none";
+  document.querySelector(".side").scrollTop = 0;
+  syncFilterRow(); setRunLabel(0);
   savePrefs();
-  if(tab==="pdf"){ renderPdfOptions(); loadPdfFiles(); return; }
+  if(tab==="pdf"){
+    if(!state.warmed){ state.warmed = true; api("/api/warm"); }   // 첫 실행을 기다리지 않도록 미리 준비
+    renderPdfOptions(); loadPdfFiles(); return;
+  }
   if(tab==="dirs"){ renderDirs(); await loadDirs(); return; }
   // 탭마다 필요한 목록이 달라서(폴더 포함 여부) 다르면 다시 불러온다
   if(state.folder && neededInclude() !== state.loadedInclude){ await reload(); return; }
+  renderExtChips();
   recompute();
 }
 
@@ -2543,22 +2763,34 @@ async function onTargetChange(){
   state.renameTarget = $("renameTarget").value;
   const dirsOnly = state.renameTarget === "dirs";
   $("extFilter").disabled = dirsOnly;                       // 폴더는 확장자가 없음
-  $("extFilter").style.opacity = dirsOnly ? ".35" : "";
-  $("extFilter").placeholder = dirsOnly ? "폴더는 확장자 없음" : "확장자 필터 (jpg,png)";
+  $("extFilter").placeholder = dirsOnly ? "폴더는 확장자 없음" : "확장자 (jpg, png)";
+  syncSegs();
   savePrefs();
   if(state.folder) await reload(); else recompute();
 }
 
+function allRulesOff(){
+  document.querySelectorAll("[data-rule].active").forEach(c=>{
+    c.classList.remove("active"); $("panel-"+c.dataset.rule).classList.remove("show");
+  });
+  recompute(); scheduleSave();
+}
 function toggleRule(chip){
   chip.classList.toggle("active");
+  if(chip.classList.contains("active")){       // 켜자마자 바로 칠 수 있게 첫 입력칸으로
+    setTimeout(()=>{ const f = $("panel-"+chip.dataset.rule).querySelector("input:not([type=checkbox])");
+                     if(f && f.offsetParent) f.focus(); }, 0);
+  }
   $("panel-"+chip.dataset.rule).classList.toggle("show", chip.classList.contains("active"));
   // '키워드별 지정값으로 변경'을 처음 켜면 빈 줄 10개를 보여준다
   if(chip.dataset.rule==="mapname" && chip.classList.contains("active") && state.mapRules.length===0)
     initMapRows(10);
-  recompute();
+  recompute(); scheduleSave();
 }
+let ruleSet = null;        // 미리보기를 계산하는 동안만 켜진 규칙을 모아 둔다 (줄마다 화면을 뒤지지 않게)
 function ruleOn(name){
-  const c = document.querySelector('.chip[data-rule="'+name+'"]');
+  if(ruleSet) return ruleSet.has(name);
+  const c = document.querySelector('[data-rule="'+name+'"]');
   return c && c.classList.contains("active");
 }
 function pickOrg(chip){
@@ -2585,13 +2817,43 @@ function renderKwFields(){
   let h = "";
   state.keywords.forEach((k,i)=>{
     h += `<div class="kwrow"><span class="kwnum">${i+1}</span>
-      <input class="field" value="${escA(k)}" placeholder="예: 계약, 2024, 회의록…"
-             oninput="onKwInput(${i}, this.value)">
+      <input class="field" value="${escA(k)}" placeholder="키워드 (예: 계약)"
+             oninput="onKwInput(${i}, this.value)" onkeydown="onKwKey(event,${i})" onpaste="onKwPaste(event,${i})">
       <button class="kwdel" onclick="removeKeyword(${i})" title="삭제">×</button></div>`;
   });
   $("kwFields").innerHTML = h;
 }
 function onKwInput(i, val){ state.keywords[i] = val; recompute(); }
+function onKwKey(e, i){                       // Enter: 아랫줄로, 마지막 줄이면 새 줄
+  if(e.key !== "Enter" || e.ctrlKey || e.metaKey || e.isComposing || e.keyCode === 229) return;
+  e.preventDefault();
+  if(i + 1 >= state.keywords.length) addKeyword();
+  else $("kwFields").querySelectorAll(".field")[i + 1].focus();
+}
+// 붙여넣은 여러 줄을 줄·칸으로 나눈다. 한 칸짜리면 null (평소처럼 붙여넣기)
+function pastedRows(e){
+  const t = ((e.clipboardData || window.clipboardData).getData("text") || "").replace(/\r\n?/g,"\n").replace(/\n+$/,"");
+  return /[\n\t]/.test(t) ? t.split("\n").map(l=>l.split("\t").map(c=>c.trim())) : null;
+}
+function onKwPaste(e, i){
+  const rows = pastedRows(e); if(!rows) return;
+  e.preventDefault();
+  const vals = rows.flat().filter(Boolean);
+  state.keywords.splice(i, vals.length, ...vals);
+  renderKwFields(); recompute(); scheduleSave();
+}
+// 엑셀의 두 열(기존 이름 | 바꿀 이름)을 한꺼번에 붙여넣는다. 한 열이면 그 칸 아래로 채운다.
+function onMapPaste(e, i, key){
+  const rows = pastedRows(e); if(!rows) return;
+  e.preventDefault();
+  rows.forEach((r, k)=>{
+    while(state.mapRules.length <= i + k) state.mapRules.push({a:"", b:""});
+    const m = state.mapRules[i + k];
+    if(r.length > 1){ m.a = r[0]; m.b = r[1]; } else m[key] = r[0];
+  });
+  renderMapFields(); recompute(); scheduleMapScan(); scheduleSave();
+  focusMapCell(i, key);
+}
 
 // ----- 키워드별 지정값으로 변경: A → B 매핑 입력 (Enter로 줄 추가) -----
 function initMapRows(n){
@@ -2603,11 +2865,11 @@ function renderMapFields(){
   let h = "";
   state.mapRules.forEach((m,i)=>{
     h += `<div class="maprow"><span class="mapnum">${i+1}</span>
-      <input class="field" value="${escA(m.a)}" placeholder="기존 이름 (예: 1)"
-             oninput="onMapInput(${i},'a',this.value)" onkeydown="onMapKey(event,${i},'a')">
+      <input class="field" value="${escA(m.a)}" placeholder="기존 이름"
+             oninput="onMapInput(${i},'a',this.value)" onkeydown="onMapKey(event,${i},'a')" onpaste="onMapPaste(event,${i},'a')">
       <span class="maparrow">→</span>
-      <input class="field" value="${escA(m.b)}" placeholder="바꿀 이름 (예: 1_이력서)"
-             oninput="onMapInput(${i},'b',this.value)" onkeydown="onMapKey(event,${i},'b')">
+      <input class="field" value="${escA(m.b)}" placeholder="바꿀 이름"
+             oninput="onMapInput(${i},'b',this.value)" onkeydown="onMapKey(event,${i},'b')" onpaste="onMapPaste(event,${i},'b')">
       <button class="mapdel" onclick="removeMapRow(${i})" title="삭제">×</button></div>`;
   });
   $("mapFields").innerHTML = h;
@@ -2688,8 +2950,8 @@ function renderMapFolders(){
       : `<span class="mfcount ${hit ? "ok" : "hint"}">${hit}개 바뀜`
         + (skip.length ? ` · <span class="warn" title="${escA(skipTip)}">⚠ 건너뜀 ${skip.length}개</span>` : "")
         + `</span>`;
-    return `<div class="mfrow"><span class="mfpath" title="${escA(f)}">${esc(f)}</span>${info}`
-      + `<button class="gobtn" onclick="openMapFolder(${i})">탐색기에서 열기</button></div>`;
+    return `<div class="mfrow"><span class="mfpath" title="${escA(f)}"><bdi>${esc(f)}</bdi></span>${info}`
+      + `<button class="gobtn" onclick="openMapFolder(${i})">탐색기로 열기</button></div>`;
   }).join("");
   const jobs = mapJobs();
   row.style.display = "";
@@ -2697,7 +2959,7 @@ function renderMapFolders(){
   const nSkip = (state.mapScan || []).reduce((a, s)=>a + (s.skipped || []).length, 0);
   $("mapApplyInfo").innerHTML = (jobs.length
     ? `폴더 ${state.mapFolders.length}개에서 <b class="ok">${jobs.length}개</b> 파일 이름이 바뀝니다.`
-    : "규칙에 해당하는 파일이 없습니다. 위 표에 왼쪽·오른쪽 값을 입력하세요.")
+    : "규칙에 해당하는 파일이 없습니다. 위에 왼쪽·오른쪽 값을 입력하세요.")
     + (nSkip ? ` <span class="warn">이미 있는 이름과 겹치거나 쓸 수 없는 이름 ${nSkip}개는 건너뜁니다 (⚠ 에 마우스를 올리면 이유가 보입니다).</span>` : "");
 }
 function askApplyMap(){
@@ -2722,7 +2984,7 @@ async function applyMapFolders(){
   if(state.folder) await reload();          // 지금 보고 있는 폴더 목록도 갱신
   let msg = `<b class="ok">폴더 ${nFolders}개에서 ${res.done}개 이름 변경 완료</b> · 실행 취소 가능`;
   if(res.errors.length) msg += ` · <span class="warn">실패 ${res.errors.length}건: ${esc(res.errors[0])}</span>`;
-  msg += ` <button class="gobtn" onclick="openMapFolder(0)">탐색기에서 열기</button>`;
+  msg += ` <button class="gobtn" onclick="openMapFolder(0)">탐색기로 열기</button>`;
   setStatus(msg, false, true);
   addHistory("여러 폴더 이름 변경",
              `폴더 ${nFolders}개 · ${res.done}개 성공`
@@ -2864,6 +3126,10 @@ function targetFolder(name, mtime){
 }
 
 function computePreview(){
+  ruleSet = new Set([...document.querySelectorAll("[data-rule].active")].map(c=>c.dataset.rule));
+  try{ computePreviewRows(); }finally{ ruleSet = null; }
+}
+function computePreviewRows(){
   const organize = state.tab==="organize";
   state.preview = [];
   state.includedCount = state.files.filter(f=>!f.excluded).length;
@@ -2930,12 +3196,13 @@ function rowClass(i){
 
 function updateStatusBar(){
   if(state.tab==="make") return;
-  const nDir = state.files.filter(f=>f.isDir).length;
-  const label = nDir ? `파일·폴더 ${state.files.length}개` : `파일 ${state.files.length}개`;
-  $("previewCount").textContent = label;
+  syncViewSeg();
+  setRunLabel(state.nApply);
   $("btnRun").disabled = state.nApply===0;
-  let msg = `${nDir?"항목":"파일"} <b>${state.files.length}</b>개 · 적용 대상 <b class="ok">${state.nApply}</b>개`;
-  if(state.nConflict) msg += ` · <span class="warn">⚠ 충돌 ${state.nConflict}개 자동 제외</span>`;
+  const n = state.files.length, organize = state.tab==="organize";
+  let msg = state.nApply ? `${n}개 중 <b class="ok">${state.nApply}개</b>${organize ? "를 옮깁니다" : "의 이름이 바뀝니다"}`
+          : organize ? "옮길 파일이 없습니다" : document.querySelector("[data-rule].active") ? "바뀌는 이름이 없습니다" : "왼쪽에서 규칙을 켜면 바뀔 이름이 바로 보입니다";
+  if(state.nConflict) msg += ` · <button class="gobtn warn" onclick="setView('conflict')">문제 ${state.nConflict}개는 빼고 실행 (보기)</button>`;
   setStatus(msg, false, true);
 }
 
@@ -2979,6 +3246,8 @@ function recompute(){
   updatePadExamples();
   if(state.tab==="make"){ renderMake(); return; }   // 폴더 만들기 탭은 별도 미리보기
   if(state.tab==="dirs"){ renderDirs(); return; }    // 폴더 목록 탭도 별도 화면
+  if(state.tab==="pdf") return;                      // PDF 탭은 이 표를 쓰지 않는다
+  $("rulesOff").disabled = !document.querySelector("[data-rule].active");
   document.body.classList.toggle("textcol", state.tab!=="organize" && (ruleOn("pertext") || rebuildPerfileOn()));
   computePreview();
   render();
@@ -3010,16 +3279,16 @@ function renderOrgTree(){
   const names = [...groups.keys()].sort((a,b)=>a.localeCompare(b,'ko'));
   const rootName = state.folder.replace(/[\\\/]+$/,'').split(/[\\\/]/).pop() || state.folder;
   let moved = 0, LIM = 8;
-  let h = `<div class="troot"><span class="ticon">📂</span><span class="tname">${esc(rootName)}</span></div><div class="tchildren">`;
+  let h = `<div class="troot"><span class="ic ic-dir"></span><span class="tname">${esc(rootName)}</span></div><div class="tchildren">`;
   names.forEach(sub=>{
     const files = groups.get(sub); moved += files.length;
     const exists = dirsLower.has(sub.toLowerCase());
-    h += `<div class="tfolder"><span class="ticon">📁</span><span class="tname">${esc(sub)}</span>`
+    h += `<div class="tfolder"><span class="ic ic-dir"></span><span class="tname">${esc(sub)}</span>`
        + `<span class="tcount">${files.length}개</span>`
        + (exists ? `<span class="tbadge texist">기존</span>` : `<span class="tbadge tnew">신규</span>`)
        + `</div><div class="tfiles">`;
     files.slice(0, LIM).forEach(n=>{
-      h += `<div class="tfile"><span class="ticon">📄</span><span>${esc(n)}</span></div>`;
+      h += `<div class="tfile"><span class="ic ic-file"></span><span>${esc(n)}</span></div>`;
     });
     if(files.length > LIM) h += `<div class="tmore">+${files.length - LIM}개 더</div>`;
     h += `</div>`;
@@ -3036,37 +3305,59 @@ function renderOrgTree(){
 // 입력칸 포커스를 유지하기 위해, 표를 다시 만들지 않고 결과 칸만 갱신
 function refreshComputed(){
   computePreview();
-  document.querySelectorAll("#rows .frow").forEach(r=>{
-    const i = parseInt(r.dataset.index);
-    const p = state.preview[i]; if(!p) return;
-    r.className = "frow " + rowClass(i);
-    const nw = r.querySelector(".new"); if(nw) nw.textContent = p.disp;
-    const st = r.querySelector(".st"); if(st) st.textContent = p.st;
-  });
-  updateStatusBar();
+  render();
 }
 
+// 새 이름에서 달라진 부분만 표시한다 (앞뒤로 같은 글자를 걷어낸 가운데)
+function diffParts(oldName, nn){
+  let a = 0, z = 0;
+  const n = Math.min(oldName.length, nn.length);
+  while(a < n && oldName[a] === nn[a]) a++;
+  while(z < n - a && oldName[oldName.length-1-z] === nn[nn.length-1-z]) z++;
+  return [nn.slice(0, a), nn.slice(a, nn.length - z), nn.slice(nn.length - z)];
+}
+function rowParts(i){
+  const f = state.files[i], p = state.preview[i];
+  return {cls:"frow " + rowClass(i),
+          old:(f.isDir ? '<span class="ic ic-dir" title="폴더"></span>' : "") + esc(f.name),
+          nw:p.target && state.tab !== "organize" ? diffParts(f.name, p.disp) : [p.disp, "", ""],
+          st:p.st, text:state.perText[f.name] || ""};
+}
+
+// 줄 수가 그대로면 이미 만든 줄에서 달라진 칸만 고친다. 예전에는 한 글자 칠 때마다
+// 표 전체를 새로 만들어, 파일 3,000개면 0.4초씩 멈췄다.
+let rowEls = [];
 function render(){
   const box = $("rows");
   if(!state.files.length){
-    box.innerHTML = '<div class="empty">' + (state.folder ?
-      "조건에 맞는 파일이 없습니다." :
-      "폴더를 선택하면 파일 목록이 표시됩니다. 행을 클릭하면 제외/포함이 전환됩니다.") + '</div>';
-    $("previewCount").textContent=""; $("btnRun").disabled=true;
-    setStatus(state.folder ? "파일 0개" : "대기 중"); return;
+    rowEls = [];
+    box.innerHTML = '<div class="empty">조건에 맞는 파일이 없습니다.</div>';
+    $("btnRun").disabled = true; setRunLabel(0); syncViewSeg();
+    setStatus(state.folder ? "조건에 맞는 파일이 없습니다" : "폴더를 먼저 골라 주세요"); return;
   }
-  let html="";
-  state.files.forEach((f,i)=>{
-    const p = state.preview[i];
-    const tv = state.perText[f.name] || "";
-    html += `<div class="frow ${rowClass(i)}" data-index="${i}" onmousedown="startRowToggle(event,${i})">
-      <span class="firstcell"><span class="grip" title="드래그하여 순서 변경" onmousedown="startReorder(event,${i})">⠿</span><span class="dot"></span></span>
-      <span class="old">${f.isDir?'<span class="ficon" title="폴더">📁</span>':''}${esc(f.name)}</span>
-      <span class="col-text"><span class="cell"><input class="tcell" value="${escA(tv)}" placeholder="텍스트" oninput="onPerTextInput(${i},this.value)" onpaste="onPerTextPaste(event,${i})" onclick="event.stopPropagation()"><span class="fillh" onmousedown="startFill(event,${i})" title="드래그하여 같은 값 채우기"></span></span></span>
-      <span class="new">${(f.isDir&&p.target)?'<span class="ficon">📁</span>':''}${esc(p.disp)}</span>
-      <span class="st">${p.st}</span></div>`;
+  if(rowEls.length === state.files.length && box.contains(rowEls[0].el)){
+    rowEls.forEach((r, i)=>{
+      const q = rowParts(i);
+      if(r.el.className !== q.cls) r.el.className = q.cls;
+      if(r.old !== q.old) r.cOld.innerHTML = r.old = q.old;
+      for(let k = 0; k < 3; k++) if(r.nw[k] !== q.nw[k]) r.cNew[k].textContent = q.nw[k];
+      r.nw = q.nw;
+      if(r.st !== q.st) r.cSt.textContent = r.st = q.st;
+      if(r.text !== q.text){ r.text = q.text; if(r.inp.value !== q.text) r.inp.value = q.text; }
+    });
+    updateStatusBar(); return;
+  }
+  const parts = state.files.map((f,i)=>rowParts(i));
+  box.innerHTML = parts.map((q,i)=>`<div class="${q.cls}" data-index="${i}" onmousedown="startRowToggle(event,${i})">
+      <span class="firstcell"><span class="grip" title="끌어서 순서 바꾸기" onmousedown="startReorder(event,${i})">⠿</span><span class="dot"></span></span>
+      <span class="old">${q.old}</span>
+      <span class="col-text"><span class="cell"><input class="tcell" value="${escA(q.text)}" placeholder="텍스트" oninput="onPerTextInput(${i},this.value)" onpaste="onPerTextPaste(event,${i})" onclick="event.stopPropagation()"><span class="fillh" onmousedown="startFill(event,${i})" title="끌어서 같은 값 채우기"></span></span></span>
+      <span class="new"><span>${esc(q.nw[0])}</span><em>${esc(q.nw[1])}</em><span>${esc(q.nw[2])}</span></span>
+      <span class="st">${q.st}</span></div>`).join("");
+  rowEls = parts.map((q,i)=>{
+    const el = box.children[i], c = el.children;
+    return {el, cOld:c[1], inp:c[2].querySelector("input"), cNew:c[3].children, cSt:c[4], old:q.old, nw:q.nw, st:q.st, text:q.text};
   });
-  box.innerHTML = html;
   updateStatusBar();
 }
 
@@ -3085,7 +3376,7 @@ function startRowToggle(e, i){
   if(e.target.closest('.grip,.tcell,.fillh,input,select,button,a')) return;
   e.preventDefault();
   const val = !state.files[i].excluded;   // 시작 행의 반대 상태를 끌고 다니며 칠함
-  rowDrag = {val};
+  rowDrag = {val, last:i};
   state.files[i].excluded = val;
   recompute();
   document.addEventListener("mousemove", onRowToggleMove);
@@ -3098,10 +3389,17 @@ function onRowToggleMove(e){
   if(!row) return;
   const idx = parseInt(row.dataset.index);
   if(isNaN(idx)) return;
-  if(state.files[idx].excluded !== rowDrag.val){
-    state.files[idx].excluded = rowDrag.val;
-    recompute();
+  // 빠르게 끌면 마우스 신호가 줄을 건너뛴다. 지나온 줄을 모두 칠한다 (걸러서 안 보이는 줄은 빼고)
+  const lo = Math.min(rowDrag.last, idx), hi = Math.max(rowDrag.last, idx);
+  rowDrag.last = idx;
+  let changed = false;
+  const view = $("rows").dataset.view;
+  for(let k = lo; k <= hi; k++){
+    if(state.files[k].excluded === rowDrag.val) continue;
+    if(view !== "all" && k !== idx && rowEls[k].el.offsetParent === null) continue;
+    state.files[k].excluded = rowDrag.val; changed = true;
   }
+  if(changed) recompute();
 }
 function onRowToggleUp(){
   document.removeEventListener("mousemove", onRowToggleMove);
@@ -3130,6 +3428,7 @@ function onReorderMove(e){
   const [m] = arr.splice(reorder.from, 1);
   arr.splice(to, 0, m);
   reorder.from = to;
+  state.sortMode = "manual"; $("sortMode").value = "manual";
   recompute();   // 순번 재계산 + 표 다시 그리기
   const moved = document.querySelector(`#rows .frow[data-index="${to}"]`);
   if(moved) moved.classList.add("dragging");
@@ -3203,7 +3502,20 @@ function showDialog(title, bodyHtml, okLabel, onOk, cancelLabel, onCancel){
   $("dlgOk").onclick = ()=>{ closeDialog(); if(onOk) onOk(); };
   $("dlgCancel").onclick = ()=>{ closeDialog(); if(onCancel) onCancel(); };
   $("scrim").classList.add("show");
+  setTimeout(()=>$("dlgOk").focus(), 0);       // Enter 로 바로 실행할 수 있게
 }
+
+// 하던 일을 막지 않는 알림
+let toastTimer;
+function toast(msg, actLabel, onAct, ms){
+  $("toastMsg").textContent = msg;
+  const a = $("toastAct");
+  a.style.display = actLabel ? "" : "none";
+  a.textContent = actLabel || ""; a.onclick = ()=>{ hideToast(); if(onAct) onAct(); };
+  $("toast").classList.add("show");
+  clearTimeout(toastTimer); toastTimer = setTimeout(hideToast, ms || 9000);
+}
+function hideToast(){ $("toast").classList.remove("show"); }
 
 function askExecute(){
   if(state.tab==="make") return askMake();
@@ -3233,7 +3545,7 @@ async function doExecute(jobs, organize){
   await reload();
   let msg = `<b class="ok">${res.done}개 ${organize?"이동":"이름 변경"} 완료</b> · 실행 취소 가능`;
   if(res.errors.length) msg += ` · <span class="warn">실패 ${res.errors.length}건: ${esc(res.errors[0])}</span>`;
-  msg += ` <button class="gobtn" onclick="openFolder()">탐색기에서 열기</button>`;
+  msg += ` <button class="gobtn" onclick="openFolder()">탐색기로 열기</button>`;
   setStatus(msg, false, true);
   addHistory(organize ? "폴더 정리" : "이름 변경",
              `${res.done}개 성공` + (res.errors.length ? ` · 실패 ${res.errors.length}건` : ""));
@@ -3265,36 +3577,47 @@ function openHist(i){
   if(h[i]) openPath(h[i].folder);
 }
 
-// 이력에서 폴더만 중복 없이 최신순으로 뽑는다
+// 최근에 연 폴더(없으면 이력의 폴더)를 중복 없이 최신순으로
+function rememberFolder(f){
+  const list = (lsGet(RECENT_KEY) || []).filter(x=>x.toLowerCase() !== f.toLowerCase());
+  list.unshift(f); lsSet(RECENT_KEY, list.slice(0, 12));
+}
 function recentFolders(n){
-  const h = lsGet(HIST_KEY) || [];
+  const all = (lsGet(RECENT_KEY) || []).concat((lsGet(HIST_KEY) || []).map(r=>r.folder));
   const seen = new Set(), out = [];
-  for(const r of h){
-    const f = (r.folder || "").trim();
-    if(!f || seen.has(f)) continue;
-    seen.add(f); out.push(f);
+  for(const r of all){
+    const f = (r || "").trim(), k = f.toLowerCase();
+    if(!f || seen.has(k)) continue;
+    seen.add(k); out.push(f);
     if(out.length >= (n || 8)) break;
   }
   return out;
 }
-function toggleRecent(e){
+function recentRows(list){
+  return list.map(f=>{
+    const name = f.replace(/[\\/]+$/, "").split(/[\\/]/).pop() || f;
+    return `<div class="recent-row"><button class="recent-item" data-go="${escA(f)}" title="이 폴더에서 작업하기">${esc(name)}<span>${esc(f)}</span></button>`
+      + `<button class="gobtn" data-open="${escA(f)}">탐색기로 열기</button></div>`;
+  }).join("");
+}
+function closeMenus(){ document.querySelectorAll(".recent-menu.show").forEach(m=>m.classList.remove("show")); }
+function toggleMenu(e, id){
   e.stopPropagation();                 // 아래 document 리스너가 곧바로 닫지 않도록
-  const menu = $("recentMenu");
-  const list = recentFolders(8);
-  menu.innerHTML = list.length
-    ? list.map((f,i)=>`<button class="recent-item" onclick="openRecent(${i})" title="${escA(f)}">${esc(f)}</button>`).join("")
-    : '<div class="recent-empty">아직 작업한 폴더가 없습니다.</div>';
-  menu.classList.toggle("show");
+  const m = $(id), was = m.classList.contains("show");
+  closeMenus();
+  if(!was) m.classList.add("show");
 }
-function openRecent(i){
-  const f = recentFolders(8)[i];
-  $("recentMenu").classList.remove("show");
-  openPath(f);
+function toggleRecent(e){
+  const list = recentFolders(10);
+  $("recentMenu").innerHTML = list.length ? recentRows(list) : '<div class="recent-empty">아직 연 폴더가 없습니다.</div>';
+  toggleMenu(e, "recentMenu");
 }
-document.addEventListener("click", ()=>{
-  const m = $("recentMenu");
-  if(m) m.classList.remove("show");   // 바깥을 클릭하면 닫는다
-});
+document.addEventListener("click", e=>{
+  const go = e.target.closest("[data-go]"), op = e.target.closest("[data-open]");
+  if(op){ openPath(op.dataset.open); return; }
+  closeMenus();                        // 바깥을 클릭하면 닫는다
+  if(go) goFolder(go.dataset.go);
+}, true);
 
 // ================= 폴더 만들기 =================
 function pickMk(chip){
@@ -3304,6 +3627,7 @@ function pickMk(chip){
   document.querySelectorAll("#tab-make .mkpanel").forEach(p=>p.classList.remove("show"));
   const p = $("mk-"+state.mkMode); if(p) p.classList.add("show");
   savePrefs();
+  syncFilterRow(); renderExtChips();
   renderMake();
 }
 
@@ -3440,31 +3764,32 @@ function renderMake(){
   if(!plan.tree.length && !plan.dirs.length){
     el.innerHTML = '<div class="empty">'
       + (state.mkMode==="fromfiles"
-          ? "상단의 <b>폴더 선택</b>으로 폴더를 지정하면, 그 안의 파일 이름으로 만들 폴더가 표시됩니다."
-          : "위에 폴더 이름을 입력하면 만들어질 구조가 여기에 표시됩니다.") + '</div>';
+          ? "위쪽 <b>폴더 선택</b>으로 폴더를 지정하면, 그 안의 파일 이름으로 만들 폴더가 표시됩니다."
+          : "왼쪽에 폴더 이름을 적으면 만들어질 구조가 여기에 보입니다.") + '</div>';
     info.textContent = "";
     if(runBtn) runBtn.disabled = true;
-    setStatus(state.folder ? "만들 폴더를 입력하세요" : "폴더를 먼저 선택하세요");
+    setRunLabel(0);
+    setStatus(state.folder ? "왼쪽에 만들 폴더 이름을 적어 주세요" : "폴더를 먼저 골라 주세요");
     return;
   }
   const rootName = state.folder
     ? (state.folder.replace(/[\\\/]+$/,"").split(/[\\\/]/).pop() || state.folder)
     : "선택한 폴더";
   const LIM = 6;
-  let h = `<div class="troot"><span class="ticon">📂</span><span class="tname">${esc(rootName)}</span></div><div class="tchildren">`;
-  if(plan.parent) h += `<div class="tfolder"><span class="ticon">📁</span><span class="tname">${esc(plan.parent)}</span><span class="tbadge tnew">상위</span></div>`;
+  let h = `<div class="troot"><span class="ic ic-dir"></span><span class="tname">${esc(rootName)}</span></div><div class="tchildren">`;
+  if(plan.parent) h += `<div class="tfolder"><span class="ic ic-dir"></span><span class="tname">${esc(plan.parent)}</span><span class="tbadge tnew">상위</span></div>`;
   const shown = plan.tree.slice(0, 60);
   shown.forEach(t=>{
     h += `<div class="tfolder" data-full="${escA(t.full)}" style="${plan.parent?'margin-left:18px':''}">`
-       + `<span class="ticon">📁</span><span class="tname">${esc(t.name)}</span>`
+       + `<span class="ic ic-dir"></span><span class="tname">${esc(t.name)}</span>`
        + (t.files.length ? `<span class="tcount">${t.files.length}개</span>` : ``)
        + (t.exists ? `<span class="tbadge texist">이미 있음</span>` : `<span class="tbadge tnew">신규</span>`)
        + `</div>`;
     if(t.subs.length || t.files.length){
       h += `<div class="tfiles" style="${plan.parent?'margin-left:42px':''}">`;
-      t.subs.forEach(sb=>{ h += `<div class="tsub"><span class="ticon">📁</span><span>${esc(sb)}</span></div>`; });
+      t.subs.forEach(sb=>{ h += `<div class="tsub"><span class="ic ic-dir"></span><span>${esc(sb)}</span></div>`; });
       if(plan.moveOn) t.files.slice(0,LIM).forEach(fn=>{
-        h += `<div class="tfile"><span class="ticon">📄</span><span>${esc(fn)}</span></div>`; });
+        h += `<div class="tfile"><span class="ic ic-file"></span><span>${esc(fn)}</span></div>`; });
       if(plan.moveOn && t.files.length>LIM) h += `<div class="tmore">+${t.files.length-LIM}개 더</div>`;
       h += `</div>`;
     }
@@ -3480,10 +3805,11 @@ function renderMake(){
   if(plan.moves.length) t += ` · 파일 ${plan.moves.length}개 이동`;
   info.textContent = t;
 
+  setRunLabel(plan.dirs.length);
   checkExisting(plan);   // 서버에 물어 '이미 있음' 배지를 정확히 표시
   if(runBtn) runBtn.disabled = !state.folder || plan.dirs.length===0;
-  let msg = state.folder ? `만들 폴더 <b class="ok">${plan.dirs.length}</b>개`
-                         : `<span class="warn">폴더를 먼저 선택하세요</span>`;
+  let msg = state.folder ? `폴더 <b class="ok">${plan.dirs.length}개</b>를 만듭니다`
+                         : `<span class="warn">어디에 만들지 폴더를 먼저 골라 주세요</span>`;
   if(plan.moves.length) msg += ` · 파일 <b>${plan.moves.length}</b>개 이동`;
   if(plan.warn) msg += ` · <span class="warn">${esc(plan.warn)}</span>`;
   setStatus(msg, false, true);
@@ -3536,7 +3862,7 @@ async function doMake(plan){
   if(res.skipped) msg += ` · 이미 있어 건너뜀 ${res.skipped}개`;
   msg += ` · 실행 취소 가능`;
   if(res.errors.length) msg += `<br><span class="warn">실패 ${res.errors.length}건: ${esc(res.errors.slice(0,3).join(" / "))}</span>`;
-  msg += ` <button class="gobtn" onclick="openFolder()">탐색기에서 열기</button>`;
+  msg += ` <button class="gobtn" onclick="openFolder()">탐색기로 열기</button>`;
   setStatus(msg, false, true);
   addHistory("폴더 만들기",
     `${res.made}개 생성` + (res.moved?` · ${res.moved}개 이동`:"") + (res.skipped?` · ${res.skipped}개 건너뜀`:"")
@@ -3546,6 +3872,7 @@ async function doMake(plan){
 // ================= 임시저장 · 최근 사용 기억 · 이력 =================
 const PREF_KEY = "fileforge.prefs.v2";     // 마지막 폴더·탭 등 (묻지 않고 복원)
 const DRAFT_KEY = "fileforge.draft.v2";    // 입력한 규칙·목록 (복원 여부를 물어봄)
+const RECENT_KEY = "fileforge.recent.v1";  // 최근에 연 폴더
 const HIST_KEY = "fileforge.history.v2";   // 처리 이력
 
 function lsGet(k){ try{ return JSON.parse(localStorage.getItem(k)||"null"); }catch(e){ return null; } }
@@ -3553,7 +3880,8 @@ function lsSet(k,v){ try{ localStorage.setItem(k, JSON.stringify(v)); }catch(e){
 
 function savePrefs(){
   lsSet(PREF_KEY, {folder:state.folder, ext:$("extFilter").value, tab:state.tab,
-                   target:state.renameTarget, org:state.org, mkMode:state.mkMode});
+                   target:state.renameTarget, org:state.org, mkMode:state.mkMode,
+                   sort:state.sortMode === "manual" ? "asc" : state.sortMode});
 }
 function collectFields(){
   const o = {};
@@ -3563,7 +3891,7 @@ function collectFields(){
 }
 function draftSnapshot(){
   return {t:Date.now(),
-          rules:[...document.querySelectorAll(".chip[data-rule]")].filter(c=>c.classList.contains("active")).map(c=>c.dataset.rule),
+          rules:[...document.querySelectorAll("[data-rule]")].filter(c=>c.classList.contains("active")).map(c=>c.dataset.rule),
           fields:collectFields(), keywords:state.keywords, mapRules:state.mapRules,
           mapFolders:state.mapFolders,
           perText:state.perText, org:state.org, mkMode:state.mkMode, target:state.renameTarget};
@@ -3584,7 +3912,7 @@ function doSave(){
   lsSet(DRAFT_KEY, d); savePrefs();
   const t = new Date(d.t), p = n=>String(n).padStart(2,"0");
   $("savedAt").textContent = draftHasContent(d)
-    ? `자동저장됨 · ${p(t.getHours())}:${p(t.getMinutes())}` : "자동저장 대기 중";
+    ? `${p(t.getHours())}:${p(t.getMinutes())} 자동 저장됨` : "";
 }
 function applyDraft(d){
   const f = d.fields || {};
@@ -3593,7 +3921,7 @@ function applyDraft(d){
     if(el.type==="checkbox") el.checked = !!f[id]; else el.value = f[id];
   });
   (d.rules||[]).forEach(r=>{
-    const c = document.querySelector('.chip[data-rule="'+r+'"]');
+    const c = document.querySelector('[data-rule="'+r+'"]');
     if(c && !c.classList.contains("active")){ c.classList.add("active"); $("panel-"+r).classList.add("show"); }
   });
   state.keywords = d.keywords || [];
@@ -3607,12 +3935,18 @@ function applyDraft(d){
   if(d.target){ state.renameTarget = d.target; if($("renameTarget")) $("renameTarget").value = d.target; }
   if(d.org){ const c = document.querySelector('#orgChips .chip[data-org="'+d.org+'"]'); if(c) pickOrg(c); }
   if(d.mkMode){ const c = document.querySelector('#mkChips .chip[data-mk="'+d.mkMode+'"]'); if(c) pickMk(c); }
-  onRebuildModeChange();
+  onRebuildModeChange(); syncSegs();
 }
 function clearDraft(){
   showDialog("입력 초기화",
     "입력해 둔 규칙·목록·텍스트를 모두 비웁니다. <b>파일은 전혀 바뀌지 않습니다.</b>",
-    "초기화", ()=>{ try{ localStorage.removeItem(DRAFT_KEY); }catch(e){} location.reload(); });
+    "초기화", resetDraft);
+}
+
+function resetDraft(){
+  clearTimeout(saveTimer);
+  try{ localStorage.removeItem(DRAFT_KEY); }catch(e){}
+  location.reload();
 }
 
 function addHistory(kind, summary, folder){
@@ -3624,16 +3958,14 @@ function addHistory(kind, summary, folder){
 function renderHistory(){
   const h = lsGet(HIST_KEY) || [];
   const box = $("histRows"); if(!box) return;
-  if(!h.length){ box.innerHTML = '<div class="hint" style="padding:10px 0">아직 실행한 작업이 없습니다.</div>'; return; }
+  if(!h.length){ box.innerHTML = '<div class="recent-empty">아직 실행한 작업이 없습니다. 최근 30건이 이 컴퓨터에만 저장됩니다.</div>'; return; }
   const p = n=>String(n).padStart(2,"0");
   box.innerHTML = h.map((r,i)=>{
     const d = new Date(r.t);
-    return `<div class="hrow"><span class="htime">${d.getFullYear()}-${p(d.getMonth()+1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}</span>`
-      + `<span class="hkind">${esc(r.kind)}</span>`
-      + `<span>${esc(r.summary)}<br><span class="hint">${esc(r.folder||"")}</span></span>`
-      + (r.folder ? `<button class="gobtn" onclick="openHist(${i})" title="${escA(r.folder)}">탐색기에서 열기</button>`
-                  : `<span></span>`)
-      + `</div>`;
+    return `<div class="hrow"><span><b>${esc(r.kind)}</b> · ${esc(r.summary)}</span>`
+      + (r.folder ? `<button class="gobtn" onclick="openHist(${i})" title="${escA(r.folder)}">탐색기로 열기</button>` : "")
+      + `<span class="hmeta">${d.getFullYear()}-${p(d.getMonth()+1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`
+      + (r.folder ? ` · ${esc(r.folder)}` : "") + `</span></div>`;
   }).join("");
 }
 
@@ -3721,7 +4053,7 @@ function renderDirs(errMsg){
   for(const nm of [...state.dirSel]) if(!visNames.has(nm)) state.dirSel.delete(nm);
   const chk = dirCheck();
   const empty = msg => '<div class="empty">' + msg + '</div>';
-  if(!state.folder) box.innerHTML = empty("상단의 <b>폴더 선택</b>으로 폴더를 지정하세요.");
+  if(!state.folder) box.innerHTML = empty("위쪽 <b>폴더 선택</b>으로 폴더를 골라 주세요.");
   else if(errMsg) box.innerHTML = empty(esc(errMsg));
   else if(state.dirFolder !== state.folder) box.innerHTML = empty("폴더를 읽는 중…");
   else if(!state.dirList.length) box.innerHTML = empty("이 폴더 안에는 폴더가 없습니다.");
@@ -3774,11 +4106,12 @@ function updateDirSummary(chk, vis){
   if(all){ all.checked = vis.length > 0 && nSel === vis.length; all.indeterminate = nSel > 0 && nSel < vis.length; }
   if(state.tab !== "dirs") return;
   $("btnRun").disabled = !chk.changed || chk.bad > 0;
+  setRunLabel(chk.changed);
   let msg;
-  if(!state.folder) msg = "폴더를 먼저 선택하세요";
-  else if(!chk.changed) msg = `폴더 ${nAll}개 · 이름을 고치면 여기에 표시됩니다`;
-  else if(chk.bad) msg = `바뀔 폴더 <b>${chk.changed}</b>개 · <span class="warn">빨간 줄 ${chk.bad}개를 먼저 고치세요</span>`;
-  else msg = `바뀔 폴더 <b class="ok">${chk.changed}</b>개 · <b>Ctrl+Enter</b> 로 실행`;
+  if(!state.folder) msg = "폴더를 먼저 골라 주세요";
+  else if(!chk.changed) msg = "새 이름 칸에서 바꿀 것만 고치세요";
+  else if(chk.bad) msg = `폴더 <b>${chk.changed}개</b>의 이름이 바뀝니다 · <span class="warn">빨간 칸 ${chk.bad}개를 먼저 고치세요</span>`;
+  else msg = `폴더 <b class="ok">${chk.changed}개</b>의 이름이 바뀝니다`;
   const shown = new Set(vis.map(d=>d.name));
   const hidden = state.dirList.filter(d=>chk.rows[d.name].ch && !shown.has(d.name)).length;
   if(hidden) msg += ` <span class="hint">(키워드로 가려진 ${hidden}개 포함)</span>`;
@@ -3958,7 +4291,7 @@ async function applyDirRenames(jobs){
   await loadDirs();
   let msg = `<b class="ok">폴더 ${res.done}개 이름 변경 완료</b> · 실행 취소 가능`;
   if(res.errors.length) msg += ` · <span class="warn">실패 ${res.errors.length}건: ${esc(res.errors[0])}</span>`;
-  msg += ` <button class="gobtn" onclick="openFolder()">탐색기에서 열기</button>`;
+  msg += ` <button class="gobtn" onclick="openFolder()">탐색기로 열기</button>`;
   setStatus(msg, false, true);
   addHistory("폴더 이름 변경", `${res.done}개 성공` + (res.errors.length ? ` · 실패 ${res.errors.length}건` : ""));
 }
@@ -4037,6 +4370,12 @@ function onGridKey(e){
     gridNavCell = null;
     return;
   }
+  if(e.key === "Enter" && el.classList.contains("tcell") && !e.ctrlKey && !e.metaKey
+     && !e.isComposing && e.keyCode !== 229){          // 표의 '붙일 텍스트': Enter 로 아랫줄
+    e.preventDefault();
+    gridGo(g.grid, g.r + (e.shiftKey ? -1 : 1), g.c, true);
+    return;
+  }
   if(e.key === "ArrowDown" || e.key === "ArrowUp"){
     e.preventDefault();
     gridGo(g.grid, g.r + (e.key === "ArrowDown" ? 1 : -1), g.c, false);
@@ -4062,9 +4401,12 @@ document.addEventListener("mousedown", ()=>{ gridNavCell = null; }, true);   // 
 // ================= 단축키 =================
 document.addEventListener("keydown", e=>{
   const dlgOpen = $("scrim").classList.contains("show");
-  if(e.key === "Escape"){ if(dlgOpen) closeDialog(); return; }
+  if(e.key === "Escape"){ if(dlgOpen) $("dlgCancel").click(); else closeMenus(); return; }
+  // 길게 누른 Enter 가 확인 창을 띄우자마자 '실행'까지 눌러 버리지 않도록
+  if(dlgOpen && e.key === "Enter" && e.repeat){ e.preventDefault(); return; }
   if((e.ctrlKey || e.metaKey) && e.key === "Enter"){
     e.preventDefault();
+    if(e.repeat) return;
     if(dlgOpen){ $("dlgOk").click(); return; }
     if(state.tab === "pdf"){ if(!$("pdfRun").disabled) runPdfOp(); }
     else if(!$("btnRun").disabled) askExecute();
@@ -4086,6 +4428,7 @@ async function init(){
   if(pref){
     if(pref.ext) $("extFilter").value = pref.ext;
     if(pref.target){ state.renameTarget = pref.target; $("renameTarget").value = pref.target; }
+    if(pref.sort) state.sortMode = pref.sort;
   }
   document.addEventListener("input", scheduleSave);
   document.addEventListener("change", scheduleSave);
@@ -4098,14 +4441,25 @@ async function init(){
     doSave();
   };
 
-  if(draftHasContent(draft)){
-    showDialog("이전 작업 내용이 있습니다",
-      "마지막으로 입력했던 규칙·목록이 저장되어 있습니다. 이어서 하시겠습니까?",
-      "이어서 하기", async ()=>{ applyDraft(draft); await startup(); },
-      "새로 시작", async ()=>{ try{ localStorage.removeItem(DRAFT_KEY); }catch(e){} await startup(); });
-  }else{
-    await startup();
-  }
+  // 예전에는 켤 때마다 '이어서 하시겠습니까?' 를 물었다. 바로 이어 주고, 원하면 비울 수 있게 한다.
+  const resume = draftHasContent(draft);
+  if(resume) applyDraft(draft);
+  syncFolderBar(); syncSegs(); syncFilterRow(); setRunLabel(0);
+  await startup();
+  if(resume) toast("지난번에 입력한 규칙과 목록을 그대로 불러왔습니다.", "비우고 새로 시작", resetDraft);
+
+  // 탐색기에서 파일을 바꾸고 돌아오면 알려 준다. 고르던 것이 풀리지 않게 자동으로 바꾸지는 않는다.
+  let lastCheck = Date.now();
+  window.addEventListener("focus", async ()=>{
+    if(!state.folder || Date.now() - lastCheck < 1500 || state.busy || $("scrim").classList.contains("show")) return;
+    lastCheck = Date.now();
+    const folder = state.folder, before = listToken;
+    const res = await api("/api/names", {folder});
+    if(res.error || folder !== state.folder || before !== listToken || state.busy) return;
+    const now = new Set(res.names);
+    if(now.size !== state.allNames.length || state.allNames.some(n=>!now.has(n)))
+      toast("폴더 내용이 바뀌었습니다.", "새로고침", ()=>reload(), 15000);
+  });
 }
 window.addEventListener("DOMContentLoaded", init);
 
@@ -4148,13 +4502,12 @@ function renderPdfOptions(){
       <option value="asc">파일명 오름차순</option>
       <option value="desc">파일명 내림차순</option>
       <option value="manual">직접 지정 (드래그 · 번호)</option></select>
-    <span class="hint">목록에 보이는 <b>위에서 아래 차례</b>로 합쳐집니다.
-      줄을 <b>위아래로 끌어</b> 옮기거나, 오른쪽 <b>순서</b> 칸에 번호를 넣고 Enter 를 누르면 그 번호가 <b>작은 것부터</b> 놓입니다.
-      (짧게 누르면 선택/해제)</span></div>`;
+    <span class="hint">목록의 <b>위에서 아래 차례</b>로 합쳐집니다.
+      줄을 끌어 옮기거나 <b>순서</b> 칸에 번호를 넣고 Enter 를 누르세요.</span></div>`;
   const nameIn = (ph)=>`<div class="row"><span class="hint">저장 이름</span>
     <input class="field" id="pdfOut" placeholder="${ph} (비우면 자동)"></div>`;
   let h = "";
-  if(op==="merge")      h = `<p class="hint">선택한 PDF들을 정렬 순서대로 하나로 합칩니다 (2개 이상).<br>각 파일 오른쪽 칸에 <b>1-5, 7-8</b> 처럼 입력하면 그 페이지만 병합합니다. (비우면 전체)</p>` + orderSel + nameIn("병합");
+  if(op==="merge")      h = `<p class="hint">선택한 PDF들을 정렬 순서대로 하나로 합칩니다 (2개 이상).<br>고른 파일의 오른쪽 칸에 <b>1-5, 7-8</b> 처럼 적으면 그 페이지만 합칩니다.</p>` + orderSel + nameIn("병합");
   else if(op==="img2pdf") h = `<p class="hint">선택한 이미지들을 정렬 순서대로 한 PDF로 묶습니다.</p>` + orderSel + nameIn("이미지병합");
   else if(op==="split") h = `<p class="hint">목록에서 PDF <b>1개</b>를 고른 뒤, 아래 두 기능 중 하나를 사용하세요.</p>
     <div class="row"><span class="hint">① 분할 기준</span>
@@ -4205,8 +4558,8 @@ async function loadPdfFiles(){
   state.pdfSelected = new Set();
   state.pdfRanges = {};
   if(!state.folder){
-    $("pdfList").innerHTML = '<div class="empty">상단의 <b>폴더 선택</b>으로 폴더를 지정하세요.</div>';
-    $("pdfListInfo").textContent = ""; updatePdfRun(); return;
+    $("pdfList").innerHTML = '<div class="empty">위쪽 <b>폴더 선택</b>으로 폴더를 골라 주세요.</div>';
+    $("pdfListInfo").textContent = ""; state.pdfFiles = []; updatePdfRun(); return;
   }
   const res = await api("/api/list", {folder:state.folder, exts:PDF_EXTS[op]});
   // 기능을 빠르게 바꾸면 먼저 보낸 요청의 답이 나중에 도착해, 이전 기능의
@@ -4248,7 +4601,7 @@ function renderPdfList(){
     }
     const dragAttr = ordered ? ` onmousedown="startPdfRowDrag(event,${i})"` : "";
     h += `<div class="pdfrow ${on?'sel':''} ${ordered?'movable':''}" data-index="${i}" onclick="togglePdfRow(${i})"${dragAttr}>
-      ${gripUi}<span class="pdfdot"></span><span class="pname">${esc(f.name)}</span>${seqUi}${rangeUi}</div>`;
+      ${gripUi}<span class="pdfdot"></span><span class="pname">${esc(f.name)}</span>${rangeUi}${seqUi}</div>`;
   });
   $("pdfList").innerHTML = h;
   $("pdfListInfo").textContent = `${state.pdfFiles.length}개 중 ${state.pdfSelected.size}개 선택`;
@@ -4325,6 +4678,8 @@ function onPdfRowDragUp(){
   document.removeEventListener("mouseup", onPdfRowDragUp);
   if(pdfDrag && pdfDrag.moved){
     pdfDragged = true;            // 뒤이어 오는 click 이 선택을 뒤집지 않도록
+    // 끄는 동안 줄을 다시 그리면 click 이 아예 안 온다. 그러면 다음번 진짜 클릭이 무시되므로 곧 푼다.
+    setTimeout(()=>{ pdfDragged = false; }, 0);
     onPdfReorderUp();
   }
   pdfDrag = null;
@@ -4391,9 +4746,18 @@ function setPdfRange(i, val){
 function updatePdfRun(){
   const n = state.pdfSelected.size;
   const ok = state.pdfOp==="merge" ? n>=2 : n>=1;
-  $("pdfRun").disabled = !ok;
+  $("pdfRun").disabled = !ok || !!state.busy;
+  $("pdfRun").innerHTML = (n ? `${n}개 ` : "") + pdfOpName() + "<kbd>Ctrl+Enter</kbd>";
+  if(state.tab !== "pdf" || state.busy) return;
+  setStatus(ok ? "원본은 그대로 두고 새 파일을 만듭니다"
+    : !state.pdfFiles.length ? "" : state.pdfOp==="merge" ? "합칠 PDF 를 2개 이상 골라 주세요"
+    : state.pdfOp==="split" ? "PDF 를 하나 골라 주세요" : "변환할 파일을 골라 주세요");
 }
 
+function pdfOpName(){
+  const c = document.querySelector('#pdfOps .chip[data-op="'+state.pdfOp+'"]');
+  return c ? c.textContent : "실행";
+}
 function setPdfResult(msg, kind){
   const el = $("pdfResult");
   el.className = kind || "";
@@ -4407,9 +4771,16 @@ async function runPdfOp(){
   const files = pdfOrderable()
     ? state.pdfFiles.filter(f=>state.pdfSelected.has(f.name)).map(f=>f.name)
     : [...state.pdfSelected];
-  $("pdfRun").disabled = true;
-  setPdfResult("처리 중… (PDF 기능 첫 사용 시 라이브러리 설치로 시간이 걸릴 수 있습니다)");
+  if(state.busy) return;
+  state.busy = true;
+  const opName = pdfOpName();
+  updatePdfRun();
+  setPdfResult("");
+  const t0 = Date.now();
+  const tick = ()=>setStatus(`${opName} 처리 중… ${Math.round((Date.now()-t0)/1000)}초`);
+  tick(); const timer = setInterval(tick, 1000);
   let res;
+  try{
   if(op==="merge"){
     const ranges = {};
     files.forEach(n=>{ const r=(state.pdfRanges[n]||"").trim(); if(r) ranges[n]=r; });
@@ -4430,9 +4801,12 @@ async function runPdfOp(){
   else if(op==="xlsmerge") res= await api("/api/xlsmerge", {folder:state.folder, files, order:gv("pdfOrder","asc"), out:gv("pdfOut","")});
   else if(op==="xlsappend")res= await api("/api/xlsappend",{folder:state.folder, files, out:gv("pdfOut",""), skipHeader:($("pdfSkipHeader")?$("pdfSkipHeader").checked:true)});
 
-  if(res.error){ setPdfResult("⚠ "+esc(res.error).replace(/\n/g,"<br>"), "warn"); updatePdfRun(); return; }
-  setPdfResult(formatPdfResult(op, res), "ok");
-  await loadPdfFiles();
+  }finally{ clearInterval(timer); state.busy = false; }
+  if(res.error){ setPdfResult(esc(res.error).replace(/\n/g,"<br>"), "warn"); updatePdfRun(); return; }
+  setPdfResult(formatPdfResult(op, res) + ` <button class="gobtn" onclick="openFolder()">탐색기로 열기</button>`, "ok");
+  const failed = (res.results || []).filter(r=>r.error).length;
+  addHistory(opName, `${files.length}개 파일` + (failed ? ` · 실패 ${failed}건` : ""));
+  await reload();                 // 새로 생긴 파일까지 목록에 반영
 }
 
 function kb(n){ return n>=1048576 ? (n/1048576).toFixed(1)+"MB" : Math.round(n/1024)+"KB"; }
@@ -4470,7 +4844,7 @@ function formatPdfResult(op, res){
   }
   if(op==="compress"){
     const ok = res.results.filter(r=>!r.error);
-    const parts = ok.map(r=>`${esc(r.name)} ${kb(r.before)}→${kb(r.after)} (${r.saved}%↓)`);
+    const parts = ok.map(r=>`${esc(r.name)} ${kb(r.before)}→${kb(r.after)} ` + (r.saved > 0 ? `(${r.saved}%↓)` : `(이미 작아서 더 줄지 않았습니다)`));
     const fail = res.results.filter(r=>r.error).map(r=>esc(r.name));
     let m = `✓ ${ok.length}개 압축 완료 [${res.engine}]<br>` + parts.join("<br>");
     if(res.engine==="pypdf") m += `<br><span class="hint">※ 더 줄이려면 Ghostscript 설치 권장</span>`;
@@ -4574,6 +4948,10 @@ class Handler(BaseHTTPRequestHandler):
                     ACTIVE_TABS[tid] = time.time() + HEARTBEAT_TTL
             return self._json({"ok": True})
 
+        if self.path == "/api/warm":    # PDF 탭을 열면 부품을 미리 불러 둔다
+            threading.Thread(target=warm_up, args=(("pypdf", "fitz", "PIL.Image"),), daemon=True).start()
+            return self._json({"ok": True})
+
         if self.path == "/api/quit":
             tid = body.get("tab", "")
             with TABS_LOCK:
@@ -4617,15 +4995,20 @@ class Handler(BaseHTTPRequestHandler):
                     return self._json({"done": done, "errors": errors,
                                        "canUndo": bool(UNDO_STACK)})
 
+                if self.path == "/api/names":      # 밖에서 파일이 바뀌었는지 가볍게 확인
+                    folder = body.get("folder", "")
+                    return self._json({"names": [n for n in os.listdir(folder) if not n.startswith(".")]})
+
                 if self.path == "/api/list":
                     folder = body.get("folder", "")
+                    if os.path.isfile(folder):      # 파일 주소를 붙여넣었으면 그 파일이 있는 폴더
+                        folder = os.path.dirname(folder)
                     if not os.path.isdir(folder):
                         return self._json({"error": "폴더를 찾을 수 없습니다: " + folder})
-                    files, all_names = list_files(folder, set(body.get("exts", [])),
-                                                  body.get("include", "files"))
-                    dirs = [n for n in all_names
-                            if os.path.isdir(os.path.join(folder, n))]
-                    return self._json({"files": files, "allNames": all_names, "dirs": dirs})
+                    files, all_names, dirs = list_files(folder, set(body.get("exts", [])),
+                                                        body.get("include", "files"))
+                    return self._json({"folder": os.path.normpath(folder), "files": files,
+                                       "allNames": all_names, "dirs": dirs})
 
                 if self.path == "/api/execute":
                     folder = body.get("folder", "")
@@ -4764,7 +5147,10 @@ class _Server(ThreadingHTTPServer):
                 self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
             except OSError:
                 pass
-        super().server_bind()
+        # HTTPServer.server_bind 는 내 주소의 '이름'을 DNS 에 물어본다. 쓰지도 않는 값인데
+        # 회사망에서는 답을 기다리느라 시작이 몇 초씩 늦어질 수 있어 건너뛴다.
+        socketserver.TCPServer.server_bind(self)
+        self.server_name, self.server_port = HOST, self.server_address[1]
 
 
 class _ReuseServer(_Server):
@@ -4783,6 +5169,7 @@ def _port_listening(port):
 
 def _is_fileforge(port):
     """그 포트를 쓰는 게 이미 실행 중인 FileForge 인지 확인."""
+    import http.client            # 이미 켜져 있을 때만 필요해 여기서 불러온다
     conn = None
     try:
         conn = http.client.HTTPConnection(HOST, port, timeout=0.5)
@@ -4806,14 +5193,16 @@ def open_server():
     기존 화면만 열어주기 위함이다."""
     last_err = None
     for port in range(BASE_PORT, BASE_PORT + 20):
-        if _port_listening(port):
-            if _is_fileforge(port):
-                return None, port      # 이미 실행 중 → 그 창을 열어준다
-            continue                   # 다른 프로그램이 쓰는 포트 → 건너뛴다
+        # 먼저 열어 본다. 비어 있는 포트에 접속부터 해 보면 윈도우는 '아무도 없음'을
+        # 알려 주기까지 0.3초를 다 기다려, 켤 때마다 그만큼 늦어졌다.
         try:
             return _Server((HOST, port), Handler), port
         except OSError as e:
             last_err = e
+            if _port_listening(port):
+                if _is_fileforge(port):
+                    return None, port  # 이미 실행 중 → 그 창을 열어준다
+                continue               # 다른 프로그램이 쓰는 포트 → 건너뛴다
             try:
                 # 듣는 프로세스는 없는데 막혔다면 직전 인스턴스의 TIME_WAIT 소켓 탓이다
                 return _ReuseServer((HOST, port), Handler), port
@@ -4871,6 +5260,18 @@ def _watchdog():
         _maybe_shutdown()
 
 
+def open_browser(url):
+    """기본 브라우저로 화면을 연다."""
+    if os.name == "nt" and not os.environ.get("BROWSER"):
+        try:
+            os.startfile(url)
+            return
+        except OSError:
+            pass
+    import webbrowser
+    webbrowser.open(url)
+
+
 def main():
     global SERVER, _START_TS
     # frozen exe 특수 모드: 폴더 다이얼로그만 띄우고 결과를 파일로 남긴 뒤 종료
@@ -4892,7 +5293,7 @@ def main():
 
     if server is None:
         # 이미 FileForge 가 떠 있다 → 두 번째 서버를 띄우지 않고 그 화면만 열어준다
-        webbrowser.open(url)
+        open_browser(url)
         return
 
     SERVER = server
@@ -4904,9 +5305,11 @@ def main():
 
     threading.Thread(target=_watchdog, daemon=True).start()          # UI 종료 감시
     threading.Thread(target=server.serve_forever, daemon=True).start()
-    opener = threading.Timer(0.4, lambda: webbrowser.open(url))
-    opener.daemon = True
-    opener.start()
+    # 포트는 이미 열려 있어 기다릴 필요가 없다. 부품 준비는 화면이 뜬 다음에 조용히 한다.
+    threading.Thread(target=open_browser, args=(url,), daemon=True).start()
+    later = threading.Timer(4, warm_up)
+    later.daemon = True
+    later.start()
     try:
         # 메인 스레드는 폴더 선택 다이얼로그 전담. STOP 이 걸리면 루프가 끝난다.
         _dialog_dispatcher()
