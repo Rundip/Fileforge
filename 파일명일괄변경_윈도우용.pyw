@@ -16,6 +16,7 @@ import os
 import queue
 import re
 import shutil
+import signal
 import socket
 import socketserver
 import subprocess
@@ -32,7 +33,9 @@ BASE_PORT = 8765          # 여기서부터 비어 있는 포트를 찾는다
 # ---------------- 파일 작업 로직 ----------------
 
 UNDO_STACK = []  # [{"moves": [(현재경로, 이전경로)], "dirs": [생성폴더]}]
-LOCK = threading.Lock()
+LOCK = threading.Lock()   # 파일을 바꾸는 일·변환은 한 번에 하나씩만
+JOB = None                # 지금 LOCK 을 쥔 작업 {"path", "since"}
+
 
 # ---------------- UI 수명 주기 (탭 닫으면 서버·프로세스 완전 종료) ----------------
 ACTIVE_TABS = {}          # tab_id -> 만료시각(epoch). 비면 열린 UI 없음 → 종료
@@ -41,11 +44,33 @@ STOP = threading.Event()  # 서버 종료 신호
 SERVER = None             # 실행 중인 HTTP 서버(전역 참조)
 _ARMED = False            # 브라우저가 최소 1번 연결됐는지(시작 직후 오종료 방지)
 _SHUTTING = False         # 종료 절차 중복 실행 방지
+CLOSED_TABS = set()       # '닫혔다'고 스스로 알려 온 탭. 신호가 그냥 끊긴 탭과 구별한다
+INFLIGHT = 0              # 지금 처리 중인 요청 수
 HEARTBEAT_TTL = 70        # ping이 없으면 이 초 뒤 탭 만료(백그라운드 스로틀 여유)
+HIDDEN_TTL = 24 * 3600    # 뒤에 가려진 탭은 브라우저가 재워서 ping 을 못 보낸다. 닫힌 게 아니므로 오래 기다린다
+BUSY_TTL = 3600           # 처리 중인 요청이 있으면 ping 이 늦어도 이만큼 더 기다린다
 CLOSE_GRACE = 3           # 닫힘 신호 후 유예(새로고침 재연결 대기 → 오종료 방지)
 ARM_TIMEOUT = 180         # 이 시간 안에 UI가 한 번도 안 열리면 스스로 종료(좀비 프로세스 방지)
                           # 느린 PC에서 브라우저가 뜨는 시간을 넉넉히 감안한 값
 _START_TS = 0.0           # 서버 시작 시각
+
+
+def app_dir():
+    """부품과 기록을 두는 폴더."""
+    return os.path.join(os.environ.get("LOCALAPPDATA") or tempfile.gettempdir(), "FileForge")
+
+
+def log(msg):
+    """멈춤·종료의 원인을 나중에 찾을 수 있게 이 PC 에만 남기는 기록. 파일 이름은 적지 않는다."""
+    try:
+        path = os.path.join(app_dir(), "log.txt")
+        os.makedirs(app_dir(), exist_ok=True)
+        if os.path.exists(path) and os.path.getsize(path) > 200_000:
+            os.replace(path, path + ".old")
+        with open(path, "a", encoding="utf-8") as f:
+            f.write(time.strftime("%Y-%m-%d %H:%M:%S ") + f"[{os.getpid()}] {msg}\n")
+    except OSError:
+        pass
 
 
 def notify_shell_change(paths):
@@ -478,7 +503,7 @@ def mount_libs():
         with zf:
             infos = [i for i in zf.infolist() if not i.is_dir()]
             tag = zf.comment.decode("ascii", "replace")
-            base = os.path.join(os.environ.get("LOCALAPPDATA") or tempfile.gettempdir(), "FileForge")
+            base = app_dir()
             try:
                 dest = _unpack_libs(zf, infos, base, tag)
             except OSError:                 # 사용자 폴더에 못 쓰는 PC 면 임시폴더에 푼다
@@ -1039,6 +1064,79 @@ def excel_to_pdf(folder, files):
     return {"results": results}
 
 
+# 변환하려고 띄운 한글·워드의 프로세스 번호. 응답이 없을 때 이것만 골라 닫는다.
+_HELPERS = set()
+
+
+def _pids(exe):
+    """이름이 exe 인 프로세스 번호들 (Windows)."""
+    import ctypes
+    from ctypes import wintypes
+
+    class Entry(ctypes.Structure):
+        _fields_ = [("dwSize", wintypes.DWORD), ("cntUsage", wintypes.DWORD), ("pid", wintypes.DWORD),
+                    ("heap", ctypes.c_size_t), ("module", wintypes.DWORD), ("threads", wintypes.DWORD),
+                    ("parent", wintypes.DWORD), ("pri", ctypes.c_long), ("flags", wintypes.DWORD),
+                    ("name", wintypes.WCHAR * 260)]
+    k = ctypes.WinDLL("kernel32")
+    k.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+    for fn in (k.Process32FirstW, k.Process32NextW):
+        fn.argtypes = [wintypes.HANDLE, ctypes.POINTER(Entry)]
+    k.CloseHandle.argtypes = [wintypes.HANDLE]
+    snap = k.CreateToolhelp32Snapshot(2, 0)
+    found, e = set(), Entry()
+    e.dwSize = ctypes.sizeof(Entry)
+    ok = k.Process32FirstW(snap, ctypes.byref(e))
+    while ok:
+        if e.name.lower() == exe:
+            found.add(e.pid)
+        ok = k.Process32NextW(snap, ctypes.byref(e))
+    k.CloseHandle(snap)
+    return found
+
+
+def _start_helper(exe, make):
+    """make() 로 한글·워드를 띄우고, 새로 생긴 프로세스를 기억해 둔다.
+    그 순간 사용자도 같은 프로그램을 켜서 어느 쪽인지 모르면 기억하지 않는다(남의 창을 닫지 않도록)."""
+    before = _pids(exe)
+    obj = make()
+    new = _pids(exe) - before
+    if len(new) == 1:
+        _HELPERS.update(new)
+    return obj
+
+
+def _kill_helpers():
+    """응답 없는 변환이 남긴 한글·워드를 닫는다. 사용자가 연 창은 대상이 아니다."""
+    for pid in list(_HELPERS):
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except OSError:
+            pass
+    _HELPERS.clear()
+
+
+@contextlib.contextmanager
+def _com_thread():
+    """요청마다 처리하는 스레드가 달라서, 한글·워드를 부르기 전에 그 스레드를 매번 준비해야 한다.
+    이것이 없으면 두 번째 변환부터 '한글(워드)이 설치돼 있지 않다'며 실패하고, 앱을 다시 켜야 풀렸다."""
+    ready = False
+    if os.name == "nt":
+        try:
+            ensure_pkg("pythoncom", "pywin32").CoInitialize()
+            ready = True
+        except Exception:
+            pass                        # pywin32 가 없으면 LibreOffice 로 넘어간다
+    try:
+        yield
+    finally:
+        _HELPERS.clear()                # 정상으로 끝났으면 이미 스스로 닫혔다
+        if ready:
+            import gc
+            gc.collect()                # 남은 COM 객체를 먼저 놓은 뒤 정리한다
+            sys.modules["pythoncom"].CoUninitialize()
+
+
 def find_hwp_com():
     """한글(Hancom Office) COM 객체 생성 시도. 실패하면 None.
     윈도우 + 한글 설치 + pywin32 가 있어야 동작한다."""
@@ -1053,7 +1151,7 @@ def find_hwp_com():
         except Exception:
             return None
     try:
-        hwp = win32.Dispatch("HWPFrame.HwpObject")
+        hwp = _start_helper("hwp.exe", lambda: win32.Dispatch("HWPFrame.HwpObject"))
     except Exception:
         return None  # 한글이 설치돼 있지 않음
     # 파일 열기 시 뜨는 자동화 보안 경고창 억제 (보안 모듈이 등록돼 있을 때 동작)
@@ -1169,7 +1267,7 @@ def find_word_com():
         except Exception:
             return None
     try:
-        word = win32.DispatchEx("Word.Application")
+        word = _start_helper("winword.exe", lambda: win32.DispatchEx("Word.Application"))
     except Exception:
         return None                          # Word 가 설치돼 있지 않음
     try:
@@ -1476,6 +1574,25 @@ def _com_call(ptr, index, restype, argtypes, *args):
     return fn(ptr, *args)
 
 
+def _bring_front(hwnd):
+    """창을 맨 앞으로. 윈도우는 지금 쓰는 창(브라우저)이 아닌 프로그램이 앞으로 나오는 것을 막으므로,
+    그 창의 입력에 잠깐 붙어서 허락받은 상태로 앞에 나온다."""
+    import ctypes
+    from ctypes import wintypes
+    user32, kernel32 = ctypes.WinDLL("user32"), ctypes.WinDLL("kernel32")
+    user32.GetForegroundWindow.restype = wintypes.HWND
+    user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, wintypes.LPVOID]
+    user32.SetForegroundWindow.argtypes = [wintypes.HWND]
+    user32.IsHungAppWindow.argtypes = [wintypes.HWND]
+    front, me = user32.GetForegroundWindow(), kernel32.GetCurrentThreadId()
+    # 응답 없는 창에 붙으면 이쪽까지 멈추므로 그때는 붙지 않는다
+    other = user32.GetWindowThreadProcessId(front, None) if front and not user32.IsHungAppWindow(front) else 0
+    joined = bool(other and other != me and user32.AttachThreadInput(other, me, True))
+    user32.SetForegroundWindow(hwnd)
+    if joined:
+        user32.AttachThreadInput(other, me, False)
+
+
 def _dialog_owner():
     """선택창이 브라우저 뒤에 숨지 않도록, 맨 앞에 두는 보이지 않는 주인 창을 만든다."""
     import ctypes
@@ -1485,23 +1602,12 @@ def _dialog_owner():
     user32.CreateWindowExW.argtypes = [wintypes.DWORD, wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.DWORD,
                                        ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
                                        wintypes.HWND, wintypes.HMENU, wintypes.HINSTANCE, wintypes.LPVOID]
-    user32.SetForegroundWindow.argtypes = [wintypes.HWND]
     user32.DestroyWindow.argtypes = [wintypes.HWND]
     x, y = user32.GetSystemMetrics(0) // 2, user32.GetSystemMetrics(1) // 2
     hwnd = user32.CreateWindowExW(0x8 | 0x80, "STATIC", "FileForge",      # TOPMOST | TOOLWINDOW
                                   0x80000000, x, y, 0, 0, None, None, None, None)      # WS_POPUP
     if hwnd:
-        # 윈도우는 지금 쓰는 창(브라우저)이 아닌 프로그램이 앞으로 나오는 것을 막는다.
-        # 그 창의 입력에 잠깐 붙어서 허락받은 상태로 앞에 나온다.
-        kernel32 = ctypes.WinDLL("kernel32")
-        user32.GetForegroundWindow.restype = wintypes.HWND
-        user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, wintypes.LPVOID]
-        front, me = user32.GetForegroundWindow(), kernel32.GetCurrentThreadId()
-        other = user32.GetWindowThreadProcessId(front, None) if front else 0
-        joined = bool(other and other != me and user32.AttachThreadInput(other, me, True))
-        user32.SetForegroundWindow(hwnd)
-        if joined:
-            user32.AttachThreadInput(other, me, False)
+        _bring_front(hwnd)
     return hwnd, user32
 
 
@@ -1597,8 +1703,74 @@ def _show_multi_folder_dialog(start=None, multi=True):
         _com_call(dlg, 2, c_ulong, [])
 
 
+_DIALOG = None                       # 지금 떠 있는 선택창 (Windows). 한 번에 하나만 띄운다
+_DIALOG_LOCK = threading.Lock()
+
+
+def _dialog_thread(box, multi, start):
+    """선택창 하나를 전담하는 스레드. 창을 닫으면 스레드째 사라져, 뒤에 남는 숨은 창이 없다."""
+    global _DIALOG
+    import ctypes
+    box["tid"] = ctypes.windll.kernel32.GetCurrentThreadId()
+    try:
+        box["picked"] = _show_multi_folder_dialog(start, multi)
+    except Exception as e:
+        box["error"] = e
+        log(f"선택창 오류: {e!r}")
+    finally:
+        with _DIALOG_LOCK:
+            _DIALOG = None
+        box["done"].set()
+        ctypes.windll.ole32.CoUninitialize()
+
+
+def show_open_dialog():
+    """떠 있는 선택창을 맨 앞으로 가져온다. 떠 있는 것이 없으면 False."""
+    box = _DIALOG
+    if os.name != "nt" or box is None:
+        return False
+    import ctypes
+    from ctypes import wintypes
+    user32 = ctypes.WinDLL("user32")
+    found = []
+
+    @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    def each(hwnd, _):
+        name = ctypes.create_unicode_buffer(32)
+        user32.GetClassNameW(wintypes.HWND(hwnd), name, 32)
+        if name.value == "#32770" and user32.IsWindowVisible(wintypes.HWND(hwnd)):
+            found.append(hwnd)
+        return True
+    user32.EnumThreadWindows(box["tid"], each, 0)
+    for hwnd in found[:1]:
+        _bring_front(hwnd)
+    return True
+
+
+def _ask_dialog_nt(multi, start):
+    """선택창을 띄워 고른 폴더 목록을 돌려준다. 이미 떠 있으면 그 창을 앞으로 꺼내 결과를 함께 기다린다.
+    (선택창을 띄운 채 화면을 새로고침해도, 다시 누르면 이어서 고를 수 있다)"""
+    global _DIALOG
+    with _DIALOG_LOCK:
+        box = _DIALOG
+        fresh = box is None
+        if fresh:
+            box = _DIALOG = {"tid": 0, "picked": [], "error": None, "done": threading.Event()}
+            threading.Thread(target=_dialog_thread, args=(box, multi, start), daemon=True).start()
+    if not fresh:
+        show_open_dialog()
+    box["done"].wait()
+    if box["error"]:
+        raise _dialog_failed(box["error"])
+    return box["picked"]
+
+
+def _dialog_failed(e):
+    return RuntimeError(f"폴더 선택창을 열지 못했습니다. 위쪽 경로 칸에 폴더 주소를 붙여넣어 주세요. ({e})")
+
+
 def _dialog_dispatcher():
-    """메인 스레드에서 돌면서 폴더 선택 요청만 처리한다.
+    """(맥·리눅스) 메인 스레드에서 돌면서 폴더 선택 요청만 처리한다.
 
     Tk 는 자신을 만든 스레드에서만 다뤄야 해서 HTTP 워커 스레드가 직접 띄울 수
     없다. 예전에는 exe 자신을 다시 실행해 다이얼로그를 띄웠는데, onefile exe 는
@@ -1649,17 +1821,19 @@ def _ask_dialog(kind, on_timeout, start=None):
     except queue.Empty:
         return on_timeout
     if isinstance(picked, Exception):       # 예전에는 '취소'와 구별되지 않아 왜 안 되는지 알 수 없었다
-        raise RuntimeError("폴더 선택창을 열지 못했습니다. 위쪽 경로 칸에 폴더 주소를 붙여넣어 주세요. "
-                           f"({picked})")
+        raise _dialog_failed(picked)
     return picked
 
 
 def pick_folders_native(start=None):
     """폴더 여러 개를 한 번에 고른다. 정리된 절대경로 목록을 돌려준다."""
-    if not _DIALOG_READY.is_set():
+    if os.name == "nt":
+        picked = _ask_dialog_nt(True, start)
+    elif not _DIALOG_READY.is_set():
         one = pick_folder_native(start)
         return [one] if one else []
-    picked = _ask_dialog("multi", [], start) or []
+    else:
+        picked = _ask_dialog("multi", [], start) or []
     out, seen = [], set()
     for p in picked:
         p = (p or "").strip().rstrip("/").replace("/", os.sep)
@@ -1754,6 +1928,10 @@ def pick_folder_native(start=None):
     메인 스레드 디스패처가 돌고 있으면 같은 프로세스 안에서 곧바로 띄운다.
     디스패처가 없을 때만 예전 방식(별도 프로세스)으로 되돌아간다.
     """
+    if os.name == "nt":
+        picked = _ask_dialog_nt(False, start)
+        return picked[0] if picked else None
+
     if _DIALOG_READY.is_set():
         picked = _ask_dialog("one", "", start)
         picked = (picked or "").strip().rstrip("/")
@@ -1810,6 +1988,8 @@ kbd{font:inherit;font-size:11.5px;padding:1px 6px;border-radius:4px;background:r
 
 .connlost{display:none;background:var(--sale);color:#fff;padding:10px 20px}
 .connlost.show{display:block}
+.restarting{position:fixed;inset:0;z-index:90;display:none;align-items:center;justify-content:center;background:rgba(255,255,255,.86);font-size:16px;font-weight:600}
+.restarting.show{display:flex}
 
 /* ===== 머리줄 ===== */
 .top{display:flex;align-items:center;gap:28px;height:52px;padding:0 20px;flex:none;
@@ -2141,6 +2321,7 @@ body.textcol .col-text{display:block}
   <b>FileForge 프로그램과 연결이 끊겼습니다.</b>
   FileForge 를 다시 실행하면 새 창이 열립니다. 이 탭은 닫아도 됩니다.
 </div>
+<div class="restarting" id="restarting" role="status">앱을 새로 켜는 중입니다…</div>
 
 <header class="top">
   <span class="brand"><img src="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAADAAAAAwCAMAAABg3Am1AAAAwFBMVEXbpdH43VjQWp22T6zg3NuvY+DQLInq15b/5jPVJHOpJmjPmaH4bGz///+uTmujOsLaY3PepnPeYaWlZOj/AP+sbue6iqbhZafgZaf3ZWf2Y2esb+h/f/9/f39/AH/TI3LhKXnJKo3eKnvQJo7JKYyqVarBX8CfPYP/AADoRm7iOXK3atPTZbHvVmnIKo39/f3YKHbDaMXkY5u0LqatM7EAAAC8LJvkWJH+3C/eMXXjZKTHW7WtbeHiSYX5ZGq0WclWT1k5AAAAQHRSTlP/+fr+/Pr79v75/vkIAfr/7PcLCwGx/WGxYbFhAgICDmJgsA2zA//+Af///v7+/v/+//7//wD+//7+/v/5//r/oXBROwAAAlFJREFUeNqVlueWokAQRosmSxhzGJ08G3QNyFoGVHz/t9pqobUBcfH7fW9VdXUfDoCInoetYedw+CNnec5UpN9rotcmGBBHiENd1+/y02nEeogvXBhhq5PHizwZUb9JBnijFuGHw//4c5Pmiwct7FTkyehjE2j+ynwU9RBaB70yH0ZhE4YP8GEY9aCjP8CHUR9u1l+W8BTI86e9nAIfQo6HbPZ5PitQfVjIATXPZwSa/WdW6P7K8yGcTvJ597KgmYri0FASv9mQkCrLvKCZW0th7Fp/wwP0sBMnI2iaBqa1tRzBb5Icj/Ckp8qJb18I3VrNV6iBygR6xsfjMTxR1CS0diE4qkoNaCCJ5jgXVjzCYJcOjsIH2rAzyjNOAisREhhjlw7Kljdg7EJPeGSBh62Y2BANpGnMOBqGMbkmLxhrli6JBjI1rRYEu91O5hPhb5L12lhPE4EPZJpmo+EEkiDOcOGFQFeWxFLqkiAOfeXnc2MqGiS8n+dJkPlEEPxW8e1Jjh9Dhk8EenMU4ut2vv5FSPm0g6Z1fZPmL9YXguDTMywWqq9YjaBYfzyDDH8VGiX8Wbjyczu9B8dq1IJbPBck/iIoSi2Y3OJJkPl5wPi3wjFL+RlkeDJqFN8kfneT54KMJzHrZfW5UOQZs0v5jJDyO3Z7P6lQ4LlSyscz+H6En8XP8PEIP4sH8PUQH7uAH9XnieMBwg/8NirXf0YX2q9fhlGRr7uuB/iKb5+GXam+iy7/OXlFfLcpd/dP5QdIPBew3ca39097d3f/Axe934j4D1/Kdk2zQjZ5AAAAAElFTkSuQmCC" alt="">FileForge</span>
@@ -2157,6 +2338,7 @@ body.textcol .col-text{display:block}
       <button class="link" onclick="toggleMenu(event,'histMenu')">작업 이력</button>
       <div class="recent-menu" id="histMenu" onclick="event.stopPropagation()"><div id="histRows"></div></div>
     </div>
+    <button class="link" id="btnRestart" onclick="restartApp()" title="앱이 멈춘 것 같을 때 누르세요. 입력한 내용과 실행 취소 기록은 그대로 남습니다">앱 새로고침</button>
     <button class="link" onclick="clearDraft()" title="입력한 규칙·목록을 모두 비웁니다. 파일은 바뀌지 않습니다">입력 초기화</button>
   </div>
 </header>
@@ -2552,24 +2734,86 @@ const $ = id => document.getElementById(id);
 
 // 서버(이 PC 의 FileForge)가 꺼졌거나 응답이 이상해도 화면이 멈추지 않도록, 실패를 늘 {error} 로 돌려준다.
 const CONN_LOST = "FileForge 프로그램과 연결이 끊겼습니다. FileForge 를 다시 실행해 주세요.";
+// 금방 끝나야 하는 요청. 이보다 늦으면 까닭 없이 기다리게 두지 않고 알린다.
+const QUICK = new Set(["/api/list","/api/names","/api/subdirs","/api/checkdirs","/api/map_scan","/api/open"]);
+const inflight = new Set();          // 답을 기다리는 요청들 — 새로고침할 때 한꺼번에 끊는다
+let restarting = false;
 async function api(path, body){
   let r;
+  const stop = new AbortController(); inflight.add(stop);
+  let slow = false;
+  const timer = QUICK.has(path) ? setTimeout(()=>{
+    slow = true;
+    toast("폴더의 답이 늦어지고 있습니다. 네트워크 폴더라면 연결을 확인해 주세요.", "앱 새로고침", restartApp, 600000);
+  }, 8000) : 0;
   try{
     r = await fetch(path,{method:"POST",headers:{"Content-Type":"application/json"},
-                          body:JSON.stringify(body||{})});
+                          body:JSON.stringify(body||{}), signal:stop.signal});
+    return await r.json();
   }catch(e){
+    if(restarting) return {error: "앱을 새로 켜는 중입니다."};
+    if(r) return {error: `프로그램이 알 수 없는 응답을 보냈습니다 (${r.status}). 오른쪽 위 '앱 새로고침'을 눌러 주세요.`};
     showConnLost(true);
     return {error: CONN_LOST};
+  }finally{
+    clearTimeout(timer); inflight.delete(stop);
+    if(slow) hideToast();
   }
-  try{ return await r.json(); }
-  catch(e){ return {error: `프로그램이 알 수 없는 응답을 보냈습니다 (${r.status}). FileForge 를 다시 실행해 주세요.`}; }
 }
+
+// 앱이 멈춘 것 같을 때: 입력을 저장하고, 프로그램을 새로 켠 뒤 화면을 다시 부른다.
+async function restartApp(){
+  if(restarting) return;
+  restarting = true;
+  clearTimeout(saveTimer);
+  try{ doSave(); }catch(e){}
+  const box = $("restarting"); box.textContent = "앱을 새로 켜는 중입니다…"; box.classList.add("show");
+  inflight.forEach(c=>c.abort());    // 답 없는 요청이 연결을 다 차지하고 있으면 새 요청이 나가지 못한다
+  const ask = (path, ms, opt)=>fetch(path, {...opt, signal:AbortSignal.timeout(ms)}).then(r=>r.json());
+  const fail = msg=>{ restarting = false; box.classList.remove("show"); setStatus(msg, true); };
+  let old;
+  try{
+    const res = await ask("/api/restart", 8000, {method:"POST", body:"{}"});
+    if(res.error) return fail(res.error);
+    old = res.pid;
+  }catch(e){ fail(CONN_LOST); showConnLost(true); return; }
+  for(const end = Date.now() + 40000; Date.now() < end; ){
+    await new Promise(r=>setTimeout(r, 250));
+    try{
+      const now = await ask("/api/hello", 1500);
+      if(now.pid && now.pid !== old){ location.reload(); return; }
+    }catch(e){}
+  }
+  fail(CONN_LOST); showConnLost(true);
+}
+// 화면 쪽에서 난 오류로 눌러도 반응이 없을 때도 빠져나갈 길을 보여 준다.
+function onPageError(e){
+  const msg = String((e.reason && e.reason.message) || e.message || "");
+  if(restarting || !msg || /ResizeObserver|AbortError/.test(msg)) return;
+  toast("화면에 문제가 생겼습니다. 단추가 듣지 않으면 새로고침해 주세요.", "앱 새로고침", restartApp, 30000);
+}
+window.addEventListener("error", onPageError);
+window.addEventListener("unhandledrejection", onPageError);
 function showConnLost(on){
   const el = $("connLost"); if(el) el.classList.toggle("show", !!on);
 }
 
+// 폴더 선택창을 띄우고 기다린다. 이미 떠 있으면 새로 청하지 않고 그 창을 앞으로 꺼낸다.
+let picking = false;
+async function askFolder(path, start){
+  if(picking){
+    const r = await api("/api/pick_show");
+    if(r.ok) setStatus("이미 열려 있는 폴더 선택창에서 골라 주세요");
+    return {};
+  }
+  picking = true;
+  const prev = $("statusBar").innerHTML;
+  setStatus("폴더 선택창에서 골라 주세요. 창이 안 보이면 단추를 한 번 더 누르세요");
+  try{ return await api(path, {start}); }
+  finally{ picking = false; setStatus(prev, false, true); }
+}
 async function pickFolder(){
-  const res = await api("/api/pick", {start: state.folder});
+  const res = await askFolder("/api/pick", state.folder);
   if(res.error){ setStatus(res.error, true); return; }
   if(res.path) await goFolder(res.path);
 }
@@ -2637,6 +2881,7 @@ async function reload(silent){
   res.files.forEach(f=>f.excluded=false);
   state.files = res.files; state.allNames = res.allNames; state.dirs = res.dirs || [];
   state.filesOrig = res.files;
+  state.canUndo = !!res.canUndo; $("btnUndo").disabled = !res.canUndo;
   if(state.sortMode === "manual") state.sortMode = "asc";
   sortFiles();
   // 파일별 텍스트는 다른 폴더로 옮겼을 때만 비운다. 예전에는 목록을 다시 읽을 때마다
@@ -2908,7 +3153,8 @@ function addMapRow(at, key){
 }
 // ----- 키워드별 지정값으로 변경: 여러 폴더에 한꺼번에 적용 -----
 async function pickManyFolders(){
-  const res = await api("/api/pick_many", {start: state.mapFolders[0] || state.folder});
+  const res = await askFolder("/api/pick_many", state.mapFolders[0] || state.folder);
+  if(res.error){ setStatus(res.error, true); return; }
   const paths = res.paths || [];
   if(!paths.length) return;                 // 취소했거나 고른 게 없음
   state.mapFolders = paths;
@@ -4777,7 +5023,12 @@ async function runPdfOp(){
   updatePdfRun();
   setPdfResult("");
   const t0 = Date.now();
-  const tick = ()=>setStatus(`${opName} 처리 중… ${Math.round((Date.now()-t0)/1000)}초`);
+  const tick = ()=>{
+    const s = Math.round((Date.now()-t0)/1000);
+    setStatus(`${opName} 처리 중… ${s}초` + (s < 60 ? ""
+      : op==="hwp2pdf" || op==="word2pdf" ? " · 한글이나 워드가 확인 창을 띄워 놓았는지 작업 표시줄을 봐 주세요"
+      : " · 너무 오래 걸리면 오른쪽 위 '앱 새로고침'으로 멈출 수 있습니다"));
+  };
   tick(); const timer = setInterval(tick, 1000);
   let res;
   try{
@@ -4878,18 +5129,28 @@ const _TAB_ID = (window.crypto && crypto.randomUUID)
 let _hbFail = 0;
 function _heartbeat(){
   fetch("/api/ping", {method:"POST", headers:{"Content-Type":"application/json"},
-                      body:JSON.stringify({tab:_TAB_ID}), keepalive:true})
+                      body:JSON.stringify({tab:_TAB_ID, hidden:document.hidden}), keepalive:true})
     .then(r=>{ if(r.ok){ _hbFail = 0; showConnLost(false); } })
     .catch(()=>{ if(++_hbFail >= 2) showConnLost(true); });   // 두 번 연속 실패하면 알린다
 }
 _heartbeat();
+// 메모리 절약 때문에 브라우저가 버렸다가 다시 불러온 탭이면, 버려진 화면의 번호를 정리한다.
+// (남겨 두면 탭을 닫아도 프로그램이 꺼지지 않는다)
+try{
+  const was = sessionStorage.getItem("ff_tab");
+  if(document.wasDiscarded && was) navigator.sendBeacon("/api/quit", JSON.stringify({tab:was}));
+  sessionStorage.setItem("ff_tab", _TAB_ID);
+}catch(e){}
 // TTL 이 70초라 15초면 충분하다. 탭을 닫을 때는 아래 sendBeacon 으로 즉시 알린다.
 setInterval(_heartbeat, 15000);
+// 다른 창을 보는 동안 브라우저는 이 탭을 재운다(신호가 끊긴다). 가려지는 순간 미리 알려 두면
+// 프로그램이 탭이 닫힌 줄 알고 스스로 꺼지지 않는다. 돌아오면 바로 연결을 확인한다.
+document.addEventListener("visibilitychange", _heartbeat);
+window.addEventListener("pageshow", e=>{ if(e.persisted) _heartbeat(); });
 function _bye(){
   try{ navigator.sendBeacon("/api/quit", JSON.stringify({tab:_TAB_ID})); }catch(e){}
 }
 window.addEventListener("pagehide", _bye);
-window.addEventListener("beforeunload", _bye);
 </script>
 </body>
 </html>
@@ -4899,6 +5160,36 @@ window.addEventListener("beforeunload", _bye);
 # ---------------- HTTP 서버 ----------------
 
 PAGE_BYTES = PAGE.encode("utf-8")   # 요청마다 90KB를 다시 인코딩하지 않도록 한 번만 변환
+
+
+_WRITES = {"/api/execute": "이름 변경·정리", "/api/undo": "실행 취소", "/api/mkdirs": "폴더 만들기",
+           "/api/rename_dirs": "폴더 이름 변경"}
+_CONVERTS = {"/api/merge", "/api/split", "/api/pdfdelete", "/api/img2pdf", "/api/pdf2img", "/api/img2img",
+             "/api/compress", "/api/excel2pdf", "/api/hwp2pdf", "/api/word2pdf", "/api/xlsmerge", "/api/xlsappend"}
+
+
+@contextlib.contextmanager
+def _turn(path):
+    """파일을 바꾸는 일과 변환은 한 번에 하나씩만 한다.
+
+    예전에는 폴더 선택창·목록 읽기까지 모두 한 줄로 세웠다. 그래서 선택창이 브라우저 뒤에 숨어 있거나
+    변환이 오래 걸리면 다른 단추까지 전부 답이 없어, 앱이 멈춘 것처럼 보였다.
+    읽기만 하는 일은 줄을 서지 않고, 줄을 설 때도 말없이 기다리지 않고 까닭을 알린다."""
+    global JOB
+    if path not in _WRITES and path not in _CONVERTS:
+        yield
+        return
+    if not LOCK.acquire(timeout=5):
+        name = _WRITES.get((JOB or {}).get("path"), "변환")
+        raise RuntimeError(f"앞서 시작한 {name} 작업이 아직 끝나지 않았습니다. 잠시 뒤 다시 해 보세요. "
+                           "계속 이러면 오른쪽 위 '앱 새로고침'을 눌러 주세요.")
+    try:
+        JOB = {"path": path, "since": time.time()}
+        with (_com_thread() if path in ("/api/hwp2pdf", "/api/word2pdf") else contextlib.nullcontext()):
+            yield
+    finally:
+        JOB = None
+        LOCK.release()
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -4920,7 +5211,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         if self.path == "/api/hello":   # 중복 실행 감지용 서명
-            return self._json({"app": "fileforge"})
+            return self._json({"app": "fileforge", "pid": os.getpid()})
         if self.path in ("/", "/index.html"):
             data = PAGE_BYTES
             self.send_response(200)
@@ -4945,7 +5236,8 @@ class Handler(BaseHTTPRequestHandler):
             with TABS_LOCK:
                 _ARMED = True
                 if tid:
-                    ACTIVE_TABS[tid] = time.time() + HEARTBEAT_TTL
+                    ACTIVE_TABS[tid] = time.time() + (HIDDEN_TTL if body.get("hidden") else HEARTBEAT_TTL)
+                    CLOSED_TABS.discard(tid)
             return self._json({"ok": True})
 
         if self.path == "/api/warm":    # PDF 탭을 열면 부품을 미리 불러 둔다
@@ -4957,13 +5249,36 @@ class Handler(BaseHTTPRequestHandler):
             with TABS_LOCK:
                 if tid in ACTIVE_TABS:  # 즉시 삭제 대신 유예: 새로고침이면 재연결로 되살아남
                     ACTIVE_TABS[tid] = min(ACTIVE_TABS[tid], time.time() + CLOSE_GRACE)
+                    CLOSED_TABS.add(tid)
             return self._json({"ok": True})
 
+        if self.path == "/api/restart":
+            err = restart_app()
+            return self._json({"error": err} if err else {"ok": True, "pid": os.getpid()})
+
+        global INFLIGHT
+        began = time.time()
+        with TABS_LOCK:
+            INFLIGHT += 1
         try:
-            with LOCK:
+            self._work(body)
+        finally:
+            with TABS_LOCK:
+                INFLIGHT -= 1
+            took = time.time() - began
+            if took > 5 and not self.path.startswith("/api/pick"):
+                log(f"느린 요청 {self.path} {took:.0f}초")
+
+    def _work(self, body):
+        """파일을 읽고 바꾸는 요청을 처리한다."""
+        try:
+            with _turn(self.path):
                 if self.path == "/api/pick":
                     path = pick_folder_native(body.get("start"))
                     return self._json({"path": path})
+
+                if self.path == "/api/pick_show":     # 떠 있는 선택창을 다시 앞으로
+                    return self._json({"ok": show_open_dialog()})
 
                 if self.path == "/api/pick_many":
                     return self._json({"paths": pick_folders_native(body.get("start"))})
@@ -5008,7 +5323,7 @@ class Handler(BaseHTTPRequestHandler):
                     files, all_names, dirs = list_files(folder, set(body.get("exts", [])),
                                                         body.get("include", "files"))
                     return self._json({"folder": os.path.normpath(folder), "files": files,
-                                       "allNames": all_names, "dirs": dirs})
+                                       "allNames": all_names, "dirs": dirs, "canUndo": bool(UNDO_STACK)})
 
                 if self.path == "/api/execute":
                     folder = body.get("folder", "")
@@ -5127,6 +5442,7 @@ class Handler(BaseHTTPRequestHandler):
         except (ValueError, RuntimeError, OSError) as e:
             self._json({"error": str(e)}, 200)
         except Exception as e:  # PDF/변환 라이브러리 오류도 UI로 안전하게 전달
+            log(f"오류 {self.path} {type(e).__name__}")
             self._json({"error": f"처리 중 오류: {e}"}, 200)
 
 
@@ -5186,6 +5502,65 @@ def _is_fileforge(port):
                 pass
 
 
+def restart_app():
+    """프로그램만 새로 켠다. 화면(탭)은 그대로 두고, 새 프로그램이 같은 주소를 이어받는다.
+    켤 수 없으면 까닭을 돌려준다."""
+    job = JOB
+    if job and job["path"] in _WRITES and time.time() - job["since"] < 30:
+        # 이름을 바꾸는 도중에 끊으면 일부만 바뀐 채로 남는다
+        return f"{_WRITES[job['path']]} 작업을 하는 중입니다. 끝난 뒤에 다시 눌러 주세요."
+    log("앱 새로고침" + (f" — {job['path']} {time.time() - job['since']:.0f}초째 처리 중이었음" if job else ""))
+    if job:                             # 어디서 멈췄는지 남긴다
+        try:
+            import faulthandler
+            with open(os.path.join(app_dir(), "log.txt"), "a", encoding="utf-8") as f:
+                faulthandler.dump_traceback(f)
+        except Exception:
+            pass
+    fd, keep = tempfile.mkstemp(prefix="fileforge-", suffix=".json")
+    with open(fd, "w", encoding="utf-8") as f:
+        json.dump(UNDO_STACK, f)        # 새로 켜도 실행 취소를 이어서 할 수 있게 넘긴다
+    env = dict(os.environ, FILEFORGE_PORT=str(SERVER.server_address[1]), FILEFORGE_UNDO=keep,
+               PYINSTALLER_RESET_ENVIRONMENT="1")       # exe 가 제 임시폴더를 새로 쓰게 한다
+    cmd = [sys.executable] if getattr(sys, "frozen", False) else [sys.executable, os.path.abspath(__file__)]
+    try:
+        subprocess.Popen(cmd, env=env, close_fds=True)
+    except OSError as e:
+        return f"다시 켜지 못했습니다. FileForge 를 직접 다시 실행해 주세요. ({e})"
+
+    def leave():
+        time.sleep(0.3)                 # 이 요청의 답이 나갈 시간
+        _kill_helpers()
+        os._exit(0)                     # 어디가 멈춰 있든 확실히 끝낸다
+    threading.Thread(target=leave, daemon=True).start()
+    return None
+
+
+def take_over():
+    """restart_app 이 켠 새 프로그램이면 앞 프로그램의 자리와 실행 취소 기록을 이어받는다.
+    아니면 None."""
+    port, keep = os.environ.pop("FILEFORGE_PORT", ""), os.environ.pop("FILEFORGE_UNDO", "")
+    os.environ.pop("PYINSTALLER_RESET_ENVIRONMENT", None)
+    if not port.isdigit():
+        return None
+    try:
+        with open(keep, encoding="utf-8") as f:
+            UNDO_STACK.extend(json.load(f))
+        os.remove(keep)
+    except (OSError, ValueError):
+        pass
+    for _ in range(100):                # 앞 프로그램이 꺼지기를 기다린다
+        for kind in (_Server, _ReuseServer):
+            if kind is _ReuseServer and _port_listening(int(port)):
+                break
+            try:
+                return kind((HOST, int(port)), Handler), int(port)
+            except OSError:
+                pass
+        time.sleep(0.1)
+    return None
+
+
 def open_server():
     """비어 있는 포트에 서버를 연다.
 
@@ -5230,6 +5605,10 @@ def _maybe_shutdown():
     with TABS_LOCK:
         if _SHUTTING or not _ARMED or ACTIVE_TABS:
             return
+    job = JOB
+    if job and job["path"] in _WRITES and time.time() - job["since"] < 120:
+        return                          # 이름을 바꾸는 중이면 다 바꾼 뒤에 끈다
+    log("열린 화면이 없어 종료")
     _shutdown_now()
 
 
@@ -5250,8 +5629,13 @@ def _watchdog():
             _START_TS += gap
             continue
         with TABS_LOCK:
-            for tid in [t for t, exp in ACTIVE_TABS.items() if exp <= now]:
+            # 처리 중인 요청이 있는데 신호만 늦은 탭은 살아 있는 것으로 본다.
+            # 예전에는 변환이 길어지는 사이 신호가 밀리면 변환 도중에 꺼졌다.
+            late = BUSY_TTL if INFLIGHT else 0
+            for tid in [t for t, exp in ACTIVE_TABS.items()
+                        if exp + (0 if t in CLOSED_TABS else late) <= now]:
                 del ACTIVE_TABS[tid]
+                CLOSED_TABS.discard(tid)
         # 브라우저가 한 번도 열리지 않으면 종료 조건(_ARMED)이 영영 안 걸려서
         # 프로세스가 계속 남는다. 그 경우도 스스로 정리하게 한다.
         if not _ARMED and now - _START_TS > ARM_TIMEOUT:
@@ -5288,7 +5672,8 @@ def main():
             pass
         return
 
-    server, port = open_server()
+    taken = take_over()
+    server, port = taken or open_server()
     url = f"http://{HOST}:{port}/"
 
     if server is None:
@@ -5306,13 +5691,18 @@ def main():
     threading.Thread(target=_watchdog, daemon=True).start()          # UI 종료 감시
     threading.Thread(target=server.serve_forever, daemon=True).start()
     # 포트는 이미 열려 있어 기다릴 필요가 없다. 부품 준비는 화면이 뜬 다음에 조용히 한다.
-    threading.Thread(target=open_browser, args=(url,), daemon=True).start()
+    if not taken:                       # 이어받았으면 화면이 이미 열려 있다
+        threading.Thread(target=open_browser, args=(url,), daemon=True).start()
+    log("새로고침으로 다시 켜짐" if taken else "켜짐")
     later = threading.Timer(4, warm_up)
     later.daemon = True
     later.start()
     try:
-        # 메인 스레드는 폴더 선택 다이얼로그 전담. STOP 이 걸리면 루프가 끝난다.
-        _dialog_dispatcher()
+        if os.name == "nt":
+            while not STOP.wait(0.5):   # 선택창은 제 스레드에서 따로 뜬다
+                pass
+        else:
+            _dialog_dispatcher()        # 맥은 메인 스레드에서만 선택창을 띄울 수 있다
     except KeyboardInterrupt:
         pass
     finally:
@@ -5325,6 +5715,7 @@ def main():
             server.server_close()
         except Exception:
             pass
+        _kill_helpers()
         os._exit(0)
 
 

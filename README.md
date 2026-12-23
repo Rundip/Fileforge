@@ -161,6 +161,8 @@ main 브랜치에 코드가 올라가면 GitHub Actions가 윈도우에서 자�
 - **확장자 단추**: 폴더에 있는 확장자와 개수를 보여 주고, 누르면 그 파일만 거름.
 - **바깥 변경 알림**: 탐색기에서 파일을 바꾸고 돌아오면 새로고침을 권함.
 - **작업 이력**: 오른쪽 위에 최근 30건 (이 컴퓨터에만 저장, 파일명은 기록하지 않음).
+- **앱 새로고침**: 멈춘 것 같을 때 서버 프로세스만 새로 켜고 같은 포트를 이어받음(`restart_app` → `take_over`).
+  입력값과 실행 취소 기록은 유지. 원인 추적용 기록은 `%LOCALAPPDATA%\FileForge\log.txt`(이 PC 에만, 파일 이름은 적지 않음).
 - **단축키**: `Ctrl+Enter` 실행 · `Ctrl+Z` 실행 취소 · `Esc` 창 닫기 · 여러 줄 입력칸에서 `Enter` 아랫줄 이동,
   방향키·`F2` 칸 이동/수정 · 폴더 목록에서 `Ctrl+C` 복사 · `Ctrl+A` 전체 선택.
 - **부분 실패 허용**: 여러 건 처리 중 일부가 실패해도 나머지는 계속 진행하고 실패 목록을 요약합니다.
@@ -190,7 +192,7 @@ main 브랜치에 코드가 올라가면 GitHub Actions가 윈도우에서 자�
 `wheels/`는 인터넷 되는 PC에서 아래 명령으로 만들 수 있습니다.
 
 ```
-pip download --dest wheels --platform win_amd64 --python-version 313 --only-binary=:all: pyinstaller pypdf Pillow pywin32 openpyxl pymupdf pillow-heif
+pip download --dest wheels --platform win_amd64 --python-version 312 --only-binary=:all: -r requirements-build.txt
 ```
 
 > EXE 빌드는 Windows에서만 가능합니다 (macOS에서 Windows용 EXE 크로스 빌드 불가).

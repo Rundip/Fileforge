@@ -1,0 +1,11 @@
+# exe 에 담는 부품. 시험을 마친 버전으로 고정한다.
+# 최신판을 그대로 받으면 시험하지 않은 부품이 배포된다 (pymupdf 2.3 은 exe 를 38MB -> 94MB 로 키웠다).
+# 올릴 때는 여기 숫자를 바꾸고 PDF·이미지·엑셀·워드·한글 기능을 다시 시험할 것.
+pyinstaller==6.22.2
+pyinstaller-hooks-contrib==2026.6
+pypdf==6.16.1
+pillow==12.3.0
+pymupdf==1.28.2
+pi-heif==1.4.0
+openpyxl==3.1.5
+pywin32==312

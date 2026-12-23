@@ -52,7 +52,7 @@ if exist "wheels" (
     echo  ※ wheels 폴더가 있어 인터넷 없이 설치합니다.
     python -m pip install --no-index --find-links=wheels pyinstaller pypdf Pillow pywin32 openpyxl pymupdf pi-heif
 ) else (
-    python -m pip install --upgrade pyinstaller pypdf Pillow pywin32 openpyxl pymupdf pi-heif
+    python -m pip install -r requirements-build.txt
 )
 if errorlevel 1 (
     echo.
