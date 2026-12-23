@@ -171,6 +171,10 @@ main 브랜치에 코드가 올라가면 GitHub Actions가 윈도우에서 자�
 
 **Windows PC에서** `EXE만들기.bat`을 더블클릭하면 `dist\FileForge.exe`가 생성됩니다.
 이 파일 하나만 복사해서 Python 없는 PC에서도 더블클릭으로 실행할 수 있습니다.
+버전을 붙인 사본 `dist\FileForge_v25.exe`도 함께 만들어집니다(내용은 같음).
+
+**버전** — 소스 맨 위의 `APP_VERSION` 숫자만 올리면 화면 왼쪽 위, exe 속성(자세히), 사본 파일 이름, GitHub 배포 제목과
+태그(`v25-날짜-시각`), `log.txt`에 모두 반영됩니다. 내려받는 파일 이름은 주소가 바뀌지 않도록 늘 `FileForge.exe`입니다.
 
 **켜는 속도** — onefile exe 는 켤 때마다 내용물을 임시폴더에 풉니다. 그래서 `FileForge.spec`은 켜는 데 필요한
 파일(14개)만 그렇게 두고, PDF·이미지·COM 부품(약 75MB)은 zip 으로 묶어 exe 끝에 붙입니다. 프로그램이 처음 필요할 때

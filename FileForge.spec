@@ -11,9 +11,31 @@ import hashlib
 import importlib.util
 import marshal
 import os
+import re
+import shutil
 import struct
 import zipfile
 from PyInstaller.utils.hooks import collect_all
+from PyInstaller.utils.win32.versioninfo import (
+    FixedFileInfo, StringFileInfo, StringStruct, StringTable, VarFileInfo, VarStruct, VSVersionInfo)
+
+# 버전은 소스의 APP_VERSION 한 곳에만 적는다
+with open('파일명일괄변경_윈도우용.pyw', encoding='utf-8') as f:
+    VERSION = re.search(r'^APP_VERSION = "(\d+(?:\.\d+){0,3})"', f.read(), re.M).group(1)
+_nums = tuple(([int(n) for n in VERSION.split('.')] + [0, 0, 0])[:4])
+# 탐색기에서 exe 의 속성 > 자세히 에 보이는 값
+VERSION_INFO = VSVersionInfo(
+    ffi=FixedFileInfo(filevers=_nums, prodvers=_nums),
+    kids=[
+        StringFileInfo([StringTable('041204B0', [      # 한국어, 유니코드
+            StringStruct('FileDescription', 'FileForge v' + VERSION),
+            StringStruct('FileVersion', VERSION),
+            StringStruct('ProductName', 'FileForge'),
+            StringStruct('ProductVersion', VERSION),
+            StringStruct('OriginalFilename', 'FileForge.exe'),
+        ])]),
+        VarFileInfo([VarStruct('Translation', [0x0412, 1200])]),
+    ])
 
 # HEIC 읽기: pi-heif 가 있으면 그걸 쓴다. pillow-heif 와 읽은 결과는 같고,
 # 저장용 인코더(libx265, 21MB)가 빠져 있어 훨씬 가볍다.
@@ -184,9 +206,15 @@ exe = EXE(
     codesign_identity=None,
     entitlements_file=None,
     icon=['FileForge.ico'],
+    version=VERSION_INFO,
 )
 
 # 다 만들어진 exe 끝에 묶음을 붙인다. zip 은 앞에 다른 내용이 있어도 그대로 열린다.
 with open(LIBS_ZIP, 'rb') as src, open(exe.name, 'ab') as out:
     out.write(src.read())
 print('[spec] 부품 묶음을 붙였습니다: %.1f MB' % (os.path.getsize(exe.name) / 1048576.0))
+
+# 버전을 붙인 사본. 예전 버전과 나란히 두고 구별할 수 있게 한다.
+_named = os.path.join(os.path.dirname(exe.name), 'FileForge_v%s.exe' % VERSION)
+shutil.copy2(exe.name, _named)
+print('[spec] FileForge v%s 완성: %s' % (VERSION, os.path.basename(_named)))

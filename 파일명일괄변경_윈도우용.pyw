@@ -27,6 +27,9 @@ import time
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+# 새로 배포할 때 이 숫자만 올린다. 화면·exe 속성·파일 이름·배포 페이지에 모두 이 값이 쓰인다.
+APP_VERSION = "25"
+
 HOST = "127.0.0.1"
 BASE_PORT = 8765          # 여기서부터 비어 있는 포트를 찾는다
 
@@ -1996,6 +1999,7 @@ kbd{font:inherit;font-size:11.5px;padding:1px 6px;border-radius:4px;background:r
   border-bottom:1px solid var(--hairline-soft)}
 .brand{display:flex;align-items:center;gap:9px;font-size:16px;font-weight:700;letter-spacing:-.01em}
 .brand img{width:24px;height:24px;display:block}
+.ver{font-size:12px;font-weight:500;letter-spacing:0;color:var(--mute);margin-left:-3px}
 .nav-tabs{display:flex;align-self:stretch;gap:4px}
 .nav-tab{padding:0 12px;color:var(--mute);font-weight:500;white-space:nowrap;position:relative}
 .nav-tab:hover{color:var(--ink)}
@@ -2324,7 +2328,7 @@ body.textcol .col-text{display:block}
 <div class="restarting" id="restarting" role="status">앱을 새로 켜는 중입니다…</div>
 
 <header class="top">
-  <span class="brand"><img src="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAADAAAAAwCAMAAABg3Am1AAAAwFBMVEXbpdH43VjQWp22T6zg3NuvY+DQLInq15b/5jPVJHOpJmjPmaH4bGz///+uTmujOsLaY3PepnPeYaWlZOj/AP+sbue6iqbhZafgZaf3ZWf2Y2esb+h/f/9/f39/AH/TI3LhKXnJKo3eKnvQJo7JKYyqVarBX8CfPYP/AADoRm7iOXK3atPTZbHvVmnIKo39/f3YKHbDaMXkY5u0LqatM7EAAAC8LJvkWJH+3C/eMXXjZKTHW7WtbeHiSYX5ZGq0WclWT1k5AAAAQHRSTlP/+fr+/Pr79v75/vkIAfr/7PcLCwGx/WGxYbFhAgICDmJgsA2zA//+Af///v7+/v/+//7//wD+//7+/v/5//r/oXBROwAAAlFJREFUeNqVlueWokAQRosmSxhzGJ08G3QNyFoGVHz/t9pqobUBcfH7fW9VdXUfDoCInoetYedw+CNnec5UpN9rotcmGBBHiENd1+/y02nEeogvXBhhq5PHizwZUb9JBnijFuGHw//4c5Pmiwct7FTkyehjE2j+ynwU9RBaB70yH0ZhE4YP8GEY9aCjP8CHUR9u1l+W8BTI86e9nAIfQo6HbPZ5PitQfVjIATXPZwSa/WdW6P7K8yGcTvJ597KgmYri0FASv9mQkCrLvKCZW0th7Fp/wwP0sBMnI2iaBqa1tRzBb5Icj/Ckp8qJb18I3VrNV6iBygR6xsfjMTxR1CS0diE4qkoNaCCJ5jgXVjzCYJcOjsIH2rAzyjNOAisREhhjlw7Kljdg7EJPeGSBh62Y2BANpGnMOBqGMbkmLxhrli6JBjI1rRYEu91O5hPhb5L12lhPE4EPZJpmo+EEkiDOcOGFQFeWxFLqkiAOfeXnc2MqGiS8n+dJkPlEEPxW8e1Jjh9Dhk8EenMU4ut2vv5FSPm0g6Z1fZPmL9YXguDTMywWqq9YjaBYfzyDDH8VGiX8Wbjyczu9B8dq1IJbPBck/iIoSi2Y3OJJkPl5wPi3wjFL+RlkeDJqFN8kfneT54KMJzHrZfW5UOQZs0v5jJDyO3Z7P6lQ4LlSyscz+H6En8XP8PEIP4sH8PUQH7uAH9XnieMBwg/8NirXf0YX2q9fhlGRr7uuB/iKb5+GXam+iy7/OXlFfLcpd/dP5QdIPBew3ca39097d3f/Axe934j4D1/Kdk2zQjZ5AAAAAElFTkSuQmCC" alt="">FileForge</span>
+  <span class="brand"><img src="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAADAAAAAwCAMAAABg3Am1AAAAwFBMVEXbpdH43VjQWp22T6zg3NuvY+DQLInq15b/5jPVJHOpJmjPmaH4bGz///+uTmujOsLaY3PepnPeYaWlZOj/AP+sbue6iqbhZafgZaf3ZWf2Y2esb+h/f/9/f39/AH/TI3LhKXnJKo3eKnvQJo7JKYyqVarBX8CfPYP/AADoRm7iOXK3atPTZbHvVmnIKo39/f3YKHbDaMXkY5u0LqatM7EAAAC8LJvkWJH+3C/eMXXjZKTHW7WtbeHiSYX5ZGq0WclWT1k5AAAAQHRSTlP/+fr+/Pr79v75/vkIAfr/7PcLCwGx/WGxYbFhAgICDmJgsA2zA//+Af///v7+/v/+//7//wD+//7+/v/5//r/oXBROwAAAlFJREFUeNqVlueWokAQRosmSxhzGJ08G3QNyFoGVHz/t9pqobUBcfH7fW9VdXUfDoCInoetYedw+CNnec5UpN9rotcmGBBHiENd1+/y02nEeogvXBhhq5PHizwZUb9JBnijFuGHw//4c5Pmiwct7FTkyehjE2j+ynwU9RBaB70yH0ZhE4YP8GEY9aCjP8CHUR9u1l+W8BTI86e9nAIfQo6HbPZ5PitQfVjIATXPZwSa/WdW6P7K8yGcTvJ597KgmYri0FASv9mQkCrLvKCZW0th7Fp/wwP0sBMnI2iaBqa1tRzBb5Icj/Ckp8qJb18I3VrNV6iBygR6xsfjMTxR1CS0diE4qkoNaCCJ5jgXVjzCYJcOjsIH2rAzyjNOAisREhhjlw7Kljdg7EJPeGSBh62Y2BANpGnMOBqGMbkmLxhrli6JBjI1rRYEu91O5hPhb5L12lhPE4EPZJpmo+EEkiDOcOGFQFeWxFLqkiAOfeXnc2MqGiS8n+dJkPlEEPxW8e1Jjh9Dhk8EenMU4ut2vv5FSPm0g6Z1fZPmL9YXguDTMywWqq9YjaBYfzyDDH8VGiX8Wbjyczu9B8dq1IJbPBck/iIoSi2Y3OJJkPl5wPi3wjFL+RlkeDJqFN8kfneT54KMJzHrZfW5UOQZs0v5jJDyO3Z7P6lQ4LlSyscz+H6En8XP8PEIP4sH8PUQH7uAH9XnieMBwg/8NirXf0YX2q9fhlGRr7uuB/iKb5+GXam+iy7/OXlFfLcpd/dP5QdIPBew3ca39097d3f/Axe934j4D1/Kdk2zQjZ5AAAAAElFTkSuQmCC" alt="">FileForge<span class="ver" title="FileForge 버전">v__VERSION__</span></span>
   <nav class="nav-tabs" aria-label="기능">
     <button class="nav-tab active" data-tab="rename" onclick="switchTab('rename')">이름 변경</button>
     <button class="nav-tab" data-tab="organize" onclick="switchTab('organize')">폴더 정리</button>
@@ -5159,7 +5163,7 @@ window.addEventListener("pagehide", _bye);
 
 # ---------------- HTTP 서버 ----------------
 
-PAGE_BYTES = PAGE.encode("utf-8")   # 요청마다 90KB를 다시 인코딩하지 않도록 한 번만 변환
+PAGE_BYTES = PAGE.replace("__VERSION__", APP_VERSION).encode("utf-8")   # 요청마다 90KB를 다시 인코딩하지 않도록 한 번만 변환
 
 
 _WRITES = {"/api/execute": "이름 변경·정리", "/api/undo": "실행 취소", "/api/mkdirs": "폴더 만들기",
@@ -5211,7 +5215,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         if self.path == "/api/hello":   # 중복 실행 감지용 서명
-            return self._json({"app": "fileforge", "pid": os.getpid()})
+            return self._json({"app": "fileforge", "version": APP_VERSION, "pid": os.getpid()})
         if self.path in ("/", "/index.html"):
             data = PAGE_BYTES
             self.send_response(200)
@@ -5693,7 +5697,7 @@ def main():
     # 포트는 이미 열려 있어 기다릴 필요가 없다. 부품 준비는 화면이 뜬 다음에 조용히 한다.
     if not taken:                       # 이어받았으면 화면이 이미 열려 있다
         threading.Thread(target=open_browser, args=(url,), daemon=True).start()
-    log("새로고침으로 다시 켜짐" if taken else "켜짐")
+    log(("새로고침으로 다시 켜짐" if taken else "켜짐") + f" (v{APP_VERSION})")
     later = threading.Timer(4, warm_up)
     later.daemon = True
     later.start()

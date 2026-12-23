@@ -115,6 +115,7 @@ if "%BUILDERR%"=="0" (
     echo  [완료] EXE가 만들어졌습니다.
     echo.
     echo    위치: %CD%\dist\FileForge.exe
+    for /f "tokens=2 delims== " %%v in ('findstr /b /c:"APP_VERSION = " "파일명일괄변경_윈도우용.pyw"') do echo    버전을 붙인 사본: dist\FileForge_v%%~v.exe
     echo.
     echo    이 파일 하나만 복사하면 Python이 없는 PC에서도 실행됩니다.
     echo    실행할 때 인터넷은 필요 없습니다.

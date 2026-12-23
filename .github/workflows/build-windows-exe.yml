@@ -49,11 +49,14 @@ jobs:
           test -f dist/FileForge.exe || { echo "EXE 가 만들어지지 않았습니다"; exit 1; }
           SIZE_MB=$(python -c "import os;print(round(os.path.getsize('dist/FileForge.exe')/1048576,1))")
           SHA=$(python -c "import hashlib;print(hashlib.sha256(open('dist/FileForge.exe','rb').read()).hexdigest())")
-          echo "완성: FileForge.exe (${SIZE_MB} MB)"
+          VERSION=$(python -c "import re;print(re.search(r'^APP_VERSION = .([0-9.]+)', open('파일명일괄변경_윈도우용.pyw',encoding='utf-8').read(), re.M).group(1))")
+          test -n "$VERSION" || { echo "버전을 읽지 못했습니다"; exit 1; }
+          echo "완성: FileForge.exe v${VERSION} (${SIZE_MB} MB)"
           {
             echo "SIZE_MB=${SIZE_MB}"
             echo "SHA256=${SHA}"
-            echo "TAG=build-$(date -u +%Y%m%d-%H%M)"
+            echo "VERSION=${VERSION}"
+            echo "TAG=v${VERSION}-$(date -u +%Y%m%d-%H%M)"
           } >> "$GITHUB_ENV"
 
       - name: 빌드 결과 보관 (릴리스와 별개로 90일간 보관)
@@ -74,6 +77,6 @@ jobs:
           python .github/make_release_notes.py > release-notes.md
           gh release create "$TAG" dist/FileForge.exe \
             --repo "$REPO" \
-            --title "FileForge $TAG" \
+            --title "FileForge v$VERSION" \
             --notes-file release-notes.md \
             --latest
