@@ -9,6 +9,7 @@ FileForge — 파일 자동화 도구 (Windows 에디션, Nike 디자인 시스�
 """
 
 import contextlib
+import errno
 import importlib
 import io
 import json
@@ -110,7 +111,7 @@ def safe_join(folder, rel):
     """folder 바깥을 벗어나는 경로 차단"""
     target = os.path.realpath(os.path.join(folder, rel))
     base = os.path.realpath(folder)
-    if not target.startswith(base + os.sep):
+    if not target.startswith(base.rstrip(os.sep) + os.sep):   # USB 같은 드라이브 맨 위(E:\)는 이미 \ 로 끝난다
         raise ValueError(f"허용되지 않는 경로: {rel}")
     # realpath 는 이미 있는 이름이면 디스크에 적힌 대소문자로 바꿔서 돌려준다.
     # 그러면 'abc' → 'ABC' 처럼 대소문자만 바꾸는 요청이 원래 이름으로 되돌아가
@@ -121,18 +122,57 @@ def safe_join(folder, rel):
     return target
 
 
+def _why(e):
+    """파일을 못 바꾼 까닭을 짧게. 윈도우 오류 문구에는 긴 경로와 임시 이름까지 섞여 나온다."""
+    if getattr(e, "winerror", None) == 32:
+        return "다른 프로그램에서 열려 있습니다. 닫고 다시 해 보세요"
+    return e.strerror or str(e)
+
+
+def _move(src, dst):
+    """파일을 옮긴다. shutil.move 는 다른 프로그램이 열어 둔 파일이면 '복사한 뒤 지우기'로 넘어가고,
+    지우지 못하면 사본만 하나 더 남긴다. 그 방법은 드라이브가 다를 때만 쓴다."""
+    try:
+        os.rename(src, dst)
+    except OSError as e:
+        if e.errno != errno.EXDEV:
+            raise
+        shutil.move(src, dst)
+
+
+def _tmp_name(path, tag):
+    """같은 폴더 안의 임시 이름. 도중에 꺼져도 알아볼 수 있게 원래 이름 뒤에 붙이되,
+    그러면 윈도우의 경로 길이 한도(260자)를 넘는 것은 짧은 이름을 쓴다."""
+    tail = f".{tag}_{uuid.uuid4().hex[:8]}"
+    if len(path) + len(tail) < 250:
+        return path + tail
+    return os.path.join(os.path.dirname(path), "~ff" + tail)
+
+
+def _is_hidden(entry):
+    """탐색기에서 안 보이는 항목인지 (desktop.ini, Thumbs.db, 엑셀이 만드는 ~$ 잠금 파일 등)."""
+    if entry.name.startswith("."):
+        return True
+    try:
+        return bool(getattr(entry.stat(), "st_file_attributes", 0) & _HIDDEN_ATTRS)
+    except OSError:
+        return False
+
+
 def list_files(folder, exts, include="files"):
     """폴더 안의 항목 목록.
 
     include — "files": 파일만 / "dirs": 폴더만 / "both": 파일+폴더.
     이름 변경 규칙은 폴더에도 그대로 쓸 수 있어서, 폴더도 목록에 담아 돌려준다.
-    (폴더는 확장자가 없으므로 확장자 필터의 영향을 받지 않는다)"""
+    (폴더는 확장자가 없으므로 확장자 필터의 영향을 받지 않는다)
+    숨김 파일은 목록에서 빼고 이름만 따로 돌려준다. 예전에는 desktop.ini 같은 파일까지 함께 바뀌었고,
+    엑셀을 켜 두면 생기는 ~$ 파일 하나 때문에 이름 변경 전체가 실패했다."""
     want_files = include in ("files", "both")
     want_dirs = include in ("dirs", "both")
     # scandir 은 디렉터리를 한 번 훑으면서 종류·수정시각을 함께 돌려준다.
     # listdir + isdir + isfile + getmtime 은 항목마다 stat 을 3~4번 호출해서,
     # 파일이 많은 폴더나 네트워크 드라이브에서 눈에 띄게 느렸다.
-    items, all_names, dir_names = [], [], []
+    items, all_names, dir_names, hidden = [], [], [], []
     with os.scandir(folder) as it:
         for entry in it:
             name = entry.name
@@ -145,6 +185,10 @@ def list_files(folder, exts, include="files"):
                 continue
             if is_dir:
                 dir_names.append(name)
+            if _is_hidden(entry):
+                hidden.append(name)          # 목록엔 안 보여도 이름은 차지하고 있다
+                continue
+            if is_dir:
                 if not want_dirs:
                     continue
             else:
@@ -160,7 +204,7 @@ def list_files(folder, exts, include="files"):
             items.append({"name": name, "mtime": mtime, "isDir": is_dir})
     # 폴더를 먼저, 그 다음 파일 — 각각 사람이 보기 좋은 자연 정렬(숫자 순)
     items.sort(key=lambda f: (not f["isDir"], _natkey(f["name"])))
-    return items, all_names, dir_names
+    return items, all_names, dir_names, hidden
 
 
 # 탐색기가 기본으로 감추는 숨김·시스템 폴더($RECYCLE.BIN 등)
@@ -233,6 +277,7 @@ def execute_jobs(folder, jobs, mode, folders=None):
         resolved.append((safe_join(base, src), safe_join(base, j["dst"])))
 
     batch, made_dirs, errors = [], [], []
+    strays = []                 # 원래 이름으로 돌려놓지 못한 것 [(지금 경로, 원래 경로)]
     if mode == "organize":
         for src, dst in resolved:
             try:
@@ -243,34 +288,58 @@ def execute_jobs(folder, jobs, mode, folders=None):
                 if not os.path.isdir(d):
                     os.makedirs(d, exist_ok=True)
                     made_dirs.append(d)
-                shutil.move(src, dst)
+                _move(src, dst)
                 batch.append((dst, src))
             except OSError as e:
-                errors.append(f"{os.path.basename(src)}: {e}")
+                errors.append(f"{os.path.basename(src)}: {_why(e)}")
+        for d in list(made_dirs):           # 옮기지 못해 빈 채로 남은 새 폴더는 치운다
+            with contextlib.suppress(OSError):
+                os.rmdir(d)
+                made_dirs.remove(d)
     else:
         # 2단계 이름 변경: 임시 이름을 거쳐 맞바꾸기 충돌도 안전하게 처리
         temps = []
-        try:
-            for src, dst in resolved:
-                tmp = src + ".tmp_" + uuid.uuid4().hex[:8]
-                os.rename(src, tmp)
-                temps.append((tmp, src, dst))
-        except OSError as e:
-            for tmp, src, _ in temps:
-                os.rename(tmp, src)
-            raise RuntimeError(f"이름 변경 실패 — 모두 원복했습니다. ({e})")
-        for tmp, src, dst in temps:
-            try:
-                if os.path.exists(dst):
-                    os.rename(tmp, src)
-                    errors.append(f"{os.path.basename(src)}: 대상에 이미 존재함")
-                else:
-                    os.rename(tmp, dst)
-                    batch.append((dst, src))
-            except OSError as e:
-                os.rename(tmp, src)
-                errors.append(f"{os.path.basename(src)}: {e}")
 
+        def put_back(tmp, src, why):
+            """원래 이름으로 돌려놓는다. 그 사이 다른 파일이 그 이름을 차지했으면 덮어쓰지 않고
+            '이름_1' 로 두고, 실행 취소로 되돌릴 수 있게 기록한다."""
+            name, left = os.path.basename(src), src
+            try:
+                left = _unique_path(os.path.dirname(src), name)
+                os.rename(tmp, left)
+            except OSError:
+                left = tmp
+            if left != src:
+                strays.append((left, src))
+                why += f" ('{os.path.basename(left)}' 이름으로 남겨 두었습니다)"
+            errors.append(f"{name}: {why}")
+
+        for src, dst in resolved:
+            tmp = _tmp_name(src, "tmp")
+            try:
+                os.rename(src, tmp)
+            except OSError as e:
+                failed = f"{os.path.basename(src)}: {_why(e)}"
+                for t, s, _ in temps:
+                    put_back(t, s, "원래 이름으로 돌리지 못했습니다")
+                if strays:
+                    UNDO_STACK.append({"moves": strays, "dirs": []})
+                    failed += " / " + " / ".join(x for x in errors if "남겨 두었습니다" in x)
+                    raise RuntimeError(f"이름 변경 실패 ({failed})")
+                raise RuntimeError(f"이름 변경 실패 — 모두 원복했습니다. ({failed})")
+            temps.append((tmp, src, dst))
+        for tmp, src, dst in temps:
+            if os.path.exists(dst):
+                put_back(tmp, src, "대상에 이미 존재함")
+                continue
+            try:
+                os.rename(tmp, dst)
+                batch.append((dst, src))
+            except OSError as e:
+                put_back(tmp, src, _why(e))
+
+    done = len(batch)
+    batch += strays
     if batch:
         UNDO_STACK.append({"moves": batch, "dirs": made_dirs})
     dirs = set(folders) if folders else {folder}
@@ -279,7 +348,7 @@ def execute_jobs(folder, jobs, mode, folders=None):
         dirs.add(os.path.dirname(src))
     dirs.update(made_dirs)
     notify_shell_change(dirs)
-    return len(batch), errors
+    return done, errors
 
 
 def undo_last():
@@ -291,14 +360,15 @@ def undo_last():
     # 되돌릴 자리를 아직 다른 항목이 차지하고 있다. 그때 shutil.move 는 폴더면 그 안으로
     # 들어가 버리고, 파일이면 덮어써서 내용이 사라졌다. 그래서 실행할 때처럼 두 단계로 한다:
     # ① 모두 임시 이름으로 옮겨 자리를 비우고 ② 원래 이름으로 돌려놓는다.
-    temps = []
+    temps, failed = [], []
     for cur, old in reversed(last["moves"]):
-        tmp = cur + ".undo_" + uuid.uuid4().hex[:8]
+        tmp = _tmp_name(cur, "undo")
         try:
             os.rename(cur, tmp)
             temps.append((tmp, cur, old))
         except OSError as e:
-            errors.append(f"{os.path.basename(cur)}: {e}")
+            failed.append((cur, old))
+            errors.append(f"{os.path.basename(cur)}: {_why(e)}")
     restored = 0
     for tmp, cur, old in temps:
         try:
@@ -306,23 +376,30 @@ def undo_last():
             if os.path.exists(old):
                 # 그 사이 다른 항목이 원래 자리를 차지했다 — 덮어쓰지 않고 그대로 둔다
                 os.rename(tmp, cur)
+                failed.append((cur, old))
                 errors.append(f"{os.path.basename(old)}: 원래 자리에 다른 항목이 있어 되돌리지 않았습니다")
                 continue
-            shutil.move(tmp, old)
+            _move(tmp, old)
             restored += 1
         except OSError as e:
             try:
                 os.rename(tmp, cur)
             except OSError:
-                pass
-            errors.append(f"{os.path.basename(cur)}: {e}")
-    removed_dirs = 0
+                cur = tmp
+            failed.append((cur, old))
+            errors.append(f"{os.path.basename(cur)}: {_why(e)}")
+    removed_dirs, left_dirs = 0, []
     for d in reversed(last["dirs"]):
         try:
             os.rmdir(d)  # 비어 있을 때만 삭제됨
             removed_dirs += 1
         except OSError:
-            pass
+            left_dirs.insert(0, d)
+    # 파일이 열려 있어 못 되돌린 것은 한 번 더 시도할 수 있게 남긴다. 예전에는 기록이 사라져 되돌릴 길이 없었다.
+    # (두 번째도 안 되면 버린다. 계속 남기면 그 앞의 작업을 되돌릴 수 없다)
+    failed = [m for m in reversed(failed) if os.path.exists(m[0])]
+    if failed and not last.get("again"):
+        UNDO_STACK.append({"moves": failed, "dirs": left_dirs, "again": True})
     dirs = set()
     for cur, old in last["moves"]:
         dirs.add(os.path.dirname(cur))
@@ -389,10 +466,10 @@ def make_dirs(folder, names, moves=None):
                 errors.append(f"{src_name}: 대상 폴더에 같은 이름이 이미 있습니다")
                 continue
             os.makedirs(os.path.dirname(dst), exist_ok=True)
-            shutil.move(src, dst)
+            _move(src, dst)
             move_batch.append((dst, src))
         except OSError as e:
-            errors.append(f"{src_name}: {e}")
+            errors.append(f"{src_name}: {_why(e)}")
 
     if created_dirs or move_batch:
         UNDO_STACK.append({"moves": move_batch, "dirs": created_dirs})
@@ -543,7 +620,7 @@ def ensure_pkg(mod_name, pip_name=None):
         raise RuntimeError(f"필요한 구성요소({pip_name or mod_name})가 빠져 있습니다. 앱을 다시 설치해 주세요.")
     pip_name = pip_name or mod_name
     proc = subprocess.run([sys.executable, "-m", "pip", "install", "--user", pip_name],
-                          capture_output=True, text=True, timeout=600)
+                          capture_output=True, text=True, errors="replace", timeout=600)
     importlib.invalidate_caches()
     try:
         return importlib.import_module(mod_name)
@@ -553,7 +630,8 @@ def ensure_pkg(mod_name, pip_name=None):
 
 
 def _natkey(name):
-    return [int(t) if t.isdigit() else t.lower() for t in re.split(r"(\d+)", name)]
+    # 홀수 번째가 숫자 묶음이다. isdigit() 로 가리면 ①·² 도 숫자로 보고 int() 가 실패해 폴더가 아예 안 열렸다.
+    return [int(t) if i % 2 else t.lower() for i, t in enumerate(re.split(r"(\d+)", name))]
 
 
 def _unique_path(folder, name):
@@ -565,6 +643,19 @@ def _unique_path(folder, name):
         cand = os.path.join(folder, f"{base}_{i}{ext}")
         i += 1
     return cand
+
+
+def _out_path(folder, name, default, ext):
+    """사용자가 적은 저장 이름으로 새 파일의 경로를 만든다. 못 쓰는 이름이면 까닭을 알린다.
+    (윈도우에서 '보고서: 최종' 은 오류도 없이 이름이 '보고서' 인 빈 파일이 된다)"""
+    name = (name or "").strip() or default
+    stem, old = os.path.splitext(name)
+    if old.lower() in (ext, ".xlsm"):       # 매크로는 옮기지 않으므로 .xlsm 으로 저장하면 엑셀이 열지 못한다
+        name = stem
+    why = check_dir_name(name + ext)
+    if why:
+        raise RuntimeError(f"저장 이름 '{name}' 을 쓸 수 없습니다. {why}")
+    return _unique_path(folder, name + ext)
 
 
 def _select_paths(folder, files, exts, order="asc"):
@@ -741,6 +832,7 @@ def pdf_merge(folder, files, order, out_name, ranges=None):
     items = _select_paths(folder, files, ["pdf"], order)
     if len(items) < 2:
         raise RuntimeError("병합하려면 PDF를 2개 이상 선택하세요.")
+    out_path = _out_path(folder, out_name, "병합", ".pdf")
     ranges = ranges or {}
     writer = pypdf.PdfWriter()
     total_pages = 0
@@ -765,10 +857,6 @@ def pdf_merge(folder, files, order, out_name, ranges=None):
                 raise  # 페이지 범위 오류·암호 안내 등은 그대로 전달
             except Exception as e:
                 raise RuntimeError(f"{name} 읽기 실패: {e}")
-    out_name = (out_name or "병합").strip()
-    if not out_name.lower().endswith(".pdf"):
-        out_name += ".pdf"
-    out_path = _unique_path(folder, out_name)
     with open(out_path, "wb") as fh:
         writer.write(fh)
     return {"output": os.path.basename(out_path), "count": len(items),
@@ -839,34 +927,58 @@ def pdf_delete_pages(folder, file, spec):
             "repaired": [os.path.basename(path)] if repaired else []}
 
 
+def _frames(path):
+    """이미지 파일의 장면들을 보이는 방향 그대로 하나씩 돌려준다.
+
+    - 휴대폰 사진은 눕혀 저장하고 '돌려서 보라'는 표시만 붙인다. 실제로 돌려 놓지 않으면 결과가 눕는다.
+    - 팩스·스캔 TIFF 는 한 파일에 여러 장이 들어 있다. 다른 형식의 여러 장(움직이는 GIF,
+      휴대폰 JPG 에 딸린 보조 사진)은 첫 장만 쓴다."""
+    from PIL import Image, ImageOps
+    with Image.open(path) as im:
+        for i in range(getattr(im, "n_frames", 1) if im.format == "TIFF" else 1):
+            if i:
+                im.seek(i)
+            yield ImageOps.exif_transpose(im)
+
+
+def _on_white(im):
+    """투명한 곳을 흰색으로 채운 RGB 이미지. 그냥 바꾸면 투명한 곳이 검게 나온다."""
+    from PIL import Image
+    if im.mode in ("RGBA", "LA", "PA") or "transparency" in im.info:
+        im = im.convert("RGBA")
+        bg = Image.new("RGB", im.size, (255, 255, 255))
+        bg.paste(im, mask=im.getchannel("A"))
+        return bg
+    return im if im.mode == "RGB" else im.convert("RGB")
+
+
 def images_to_pdf(folder, files, order, out_name):
     ensure_pkg("PIL", "Pillow")
-    from PIL import Image
+    pypdf = ensure_pkg("pypdf")
     items = _select_paths(folder, files,
                           ["jpg", "jpeg", "png", "bmp", "tif", "tiff", "gif", "webp"], order)
     if not items:
         raise RuntimeError("이미지 파일을 선택하세요.")
-    imgs = []
+    out_path = _out_path(folder, out_name, "이미지병합", ".pdf")
+    # 한 장씩 PDF 로 만들어 이어 붙인다. 모두 펼쳐 들고 있으면 휴대폰 사진 100장에 메모리가 3GB 넘게 든다.
+    writer = pypdf.PdfWriter()
     for name, path in items:
         try:
-            im = Image.open(path)
-            imgs.append(im.convert("RGB") if im.mode != "RGB" else im)
+            for im in _frames(path):
+                page = io.BytesIO()
+                _on_white(im).save(page, "PDF")
+                writer.append(page)
         except Exception as e:
             raise RuntimeError(f"{name} 열기 실패: {e}")
-    out_name = (out_name or "이미지병합").strip()
-    if not out_name.lower().endswith(".pdf"):
-        out_name += ".pdf"
-    out_path = _unique_path(folder, out_name)
-    imgs[0].save(out_path, "PDF", save_all=True, append_images=imgs[1:])
-    return {"output": os.path.basename(out_path), "count": len(imgs)}
+    with open(out_path, "wb") as fh:
+        writer.write(fh)
+    return {"output": os.path.basename(out_path), "count": len(items)}
 
 
 def pdf_to_images(folder, files, fmt, dpi):
     """선택한 PDF의 각 페이지를 이미지(JPG/PNG)로 저장. 파일명은 원본 그대로 유지하고,
     여러 페이지면 이름_1, 이름_2… 로 저장한다. (원본 PDF는 그대로 둠)"""
-    fitz = ensure_pkg("fitz", "pymupdf")
     ensure_pkg("PIL", "Pillow")
-    from PIL import Image
     f = (fmt or "jpg").lower()
     ext = "png" if f == "png" else ("jpeg" if f == "jpeg" else "jpg")
     save_fmt = "PNG" if ext == "png" else "JPEG"
@@ -878,27 +990,11 @@ def pdf_to_images(folder, files, fmt, dpi):
     items = _select_paths(folder, files, ["pdf"])
     if not items:
         raise RuntimeError("PDF 파일을 선택하세요.")
-    mat = fitz.Matrix(dpi / 72.0, dpi / 72.0)   # 72dpi 기준 확대 배율
     results = []
     total = 0
     for name, path in items:
         try:
-            doc = fitz.open(path)
-            n = doc.page_count
-            base = os.path.splitext(os.path.basename(path))[0]
-            width = len(str(n))          # 페이지 번호 자릿수 (예: 12페이지 → 2자리)
-            count = 0
-            for i in range(n):
-                pix = doc.load_page(i).get_pixmap(matrix=mat, alpha=False)
-                im = Image.frombytes("RGB", (pix.width, pix.height), pix.samples)
-                out_name = f"{base}.{ext}" if n == 1 else f"{base}_{str(i + 1).zfill(width)}.{ext}"
-                out_path = _unique_path(folder, out_name)
-                if save_fmt == "JPEG":
-                    im.save(out_path, "JPEG", quality=90)
-                else:
-                    im.save(out_path, "PNG")
-                count += 1
-            doc.close()
+            count = len(_pdf_pages_to_images(path, folder, ext, save_fmt, dpi))
             total += count
             results.append({"name": name, "count": count})
         except Exception as e:
@@ -908,19 +1004,13 @@ def pdf_to_images(folder, files, fmt, dpi):
 
 def _save_image_as(im, out_path, save_fmt):
     """PIL 이미지를 JPEG/PNG로 저장. JPEG는 투명 배경을 흰색으로 평면화."""
-    from PIL import Image
     if save_fmt == "JPEG":
-        if im.mode in ("RGBA", "LA", "P"):
-            im = im.convert("RGBA")
-            bg = Image.new("RGB", im.size, (255, 255, 255))
-            bg.paste(im, mask=im.split()[-1])
-            im = bg
-        elif im.mode != "RGB":
-            im = im.convert("RGB")
-        im.save(out_path, "JPEG", quality=90)
+        _on_white(im).save(out_path, "JPEG", quality=90)
     else:  # PNG
         if im.mode == "P":
             im = im.convert("RGBA")
+        elif im.mode == "CMYK":             # 인쇄용 색은 PNG 로 저장할 수 없다
+            im = im.convert("RGB")
         im.save(out_path, "PNG")
 
 
@@ -930,12 +1020,14 @@ def _pdf_pages_to_images(path, folder, ext, save_fmt, dpi):
     fitz = ensure_pkg("fitz", "pymupdf")
     from PIL import Image
     doc = fitz.open(path)
-    n = doc.page_count
-    base = os.path.splitext(os.path.basename(path))[0]
-    width = len(str(n))
-    mat = fitz.Matrix(dpi / 72.0, dpi / 72.0)
     outs = []
     try:
+        if doc.needs_pass:
+            raise RuntimeError("열기 암호가 걸린 PDF입니다. 암호를 풀어 저장한 뒤 다시 시도해 주세요.")
+        n = doc.page_count
+        base = os.path.splitext(os.path.basename(path))[0]
+        width = len(str(n))          # 페이지 번호 자릿수 (예: 12페이지 → 2자리)
+        mat = fitz.Matrix(dpi / 72.0, dpi / 72.0)   # 72dpi 기준 확대 배율
         for i in range(n):
             pix = doc.load_page(i).get_pixmap(matrix=mat, alpha=False)
             im = Image.frombytes("RGB", (pix.width, pix.height), pix.samples)
@@ -950,10 +1042,9 @@ def _pdf_pages_to_images(path, folder, ext, save_fmt, dpi):
 
 def images_convert(folder, files, fmt, dpi=150):
     """선택한 이미지·PDF를 JPG/JPEG/PNG 중 고른 형식으로 일괄 변환한다.
-    파일명(확장자 제외)은 그대로 두고, PDF는 페이지별로 이름_1, 이름_2… 로 저장한다.
+    파일명(확장자 제외)은 그대로 두고, PDF와 여러 장짜리 TIFF는 페이지별로 이름_1, 이름_2… 로 저장한다.
     (원본은 유지 · HEIC/HEIF도 지원 · 투명 배경은 흰색으로 채움)"""
     ensure_pkg("PIL", "Pillow")
-    from PIL import Image
     f = (fmt or "jpg").lower()
     if f not in ("jpg", "jpeg", "png"):
         raise RuntimeError("형식은 JPG, JPEG, PNG 중에서 선택하세요.")
@@ -984,16 +1075,19 @@ def images_convert(folder, files, fmt, dpi=150):
         try:
             if path.lower().endswith(".pdf"):
                 outs = _pdf_pages_to_images(path, folder, f, save_fmt, dpi)
-                ok += 1
-                results.append({"name": name, "output": outs[0] if outs else "",
-                                "count": len(outs)})
-                continue
-            im = Image.open(path)
-            base = os.path.splitext(os.path.basename(path))[0]
-            out_path = _unique_path(folder, f"{base}.{f}")
-            _save_image_as(im, out_path, save_fmt)
+            else:
+                base = os.path.splitext(os.path.basename(path))[0]
+                outs = []
+                with contextlib.closing(_frames(path)) as frames:
+                    im, more = next(frames), next(frames, None)
+                    while im is not None:
+                        num = f"_{len(outs) + 1}" if more is not None or outs else ""
+                        out_path = _unique_path(folder, f"{base}{num}.{f}")
+                        _save_image_as(im, out_path, save_fmt)
+                        outs.append(os.path.basename(out_path))
+                        im, more = more, next(frames, None)
             ok += 1
-            results.append({"name": name, "output": os.path.basename(out_path), "count": 1})
+            results.append({"name": name, "output": outs[0] if outs else "", "count": len(outs)})
         except Exception as e:
             results.append({"name": name, "error": str(e)})
     return {"results": results, "fmt": f, "count": ok}
@@ -1014,8 +1108,8 @@ def compress_pdf(folder, files, level):
                 setting = {"high": "/screen", "medium": "/ebook", "low": "/printer"}.get(level, "/ebook")
                 r = subprocess.run([gs, "-sDEVICE=pdfwrite", "-dCompatibilityLevel=1.4",
                                     f"-dPDFSETTINGS={setting}", "-dNOPAUSE", "-dBATCH", "-dQUIET",
-                                    f"-sOutputFile={out_path}", path],
-                                   capture_output=True, text=True, timeout=600)
+                                    "-sOutputFile=" + out_path.replace("%", "%%"), path],   # % 는 쪽 번호 자리로 읽힌다
+                                   capture_output=True, text=True, errors="replace", timeout=600)
                 if r.returncode != 0 or not os.path.exists(out_path):
                     results.append({"name": name, "error": "압축 실패"})
                     continue
@@ -1054,7 +1148,7 @@ def excel_to_pdf(folder, files):
         try:
             with tempfile.TemporaryDirectory() as td:
                 r = subprocess.run([soffice, "--headless", "--convert-to", "pdf", "--outdir", td, path],
-                                   capture_output=True, text=True, timeout=600)
+                                   capture_output=True, text=True, errors="replace", timeout=600)
                 produced = os.path.join(td, os.path.splitext(os.path.basename(path))[0] + ".pdf")
                 if os.path.exists(produced):
                     dst = _unique_path(folder, os.path.splitext(name)[0] + ".pdf")
@@ -1235,7 +1329,7 @@ def hwp_to_pdf(folder, files):
         try:
             with tempfile.TemporaryDirectory() as td:
                 r = subprocess.run([soffice, "--headless", "--convert-to", "pdf", "--outdir", td, path],
-                                   capture_output=True, text=True, timeout=600)
+                                   capture_output=True, text=True, errors="replace", timeout=600)
                 produced = os.path.join(td, os.path.splitext(os.path.basename(path))[0] + ".pdf")
                 if os.path.exists(produced):
                     dst = _unique_path(folder, os.path.splitext(name)[0] + ".pdf")
@@ -1304,7 +1398,7 @@ def _soffice_to_pdf(folder, items, soffice, fail_msg):
         try:
             with tempfile.TemporaryDirectory() as td:
                 r = subprocess.run([soffice, "--headless", "--convert-to", "pdf", "--outdir", td, path],
-                                   capture_output=True, text=True, timeout=600)
+                                   capture_output=True, text=True, errors="replace", timeout=600)
                 produced = os.path.join(td, os.path.splitext(os.path.basename(path))[0] + ".pdf")
                 if os.path.exists(produced):
                     dst = _unique_path(folder, os.path.splitext(name)[0] + ".pdf")
@@ -1401,6 +1495,7 @@ def _copy_sheet_content(src_ws, dst_ws):
         d = dst_ws.column_dimensions[col]
         if dim.width is not None:
             d.width = dim.width
+        d.min, d.max = dim.min, dim.max      # 너비 하나가 여러 열(A~D)에 걸쳐 있을 수 있다
         d.hidden = dim.hidden
     for idx, dim in src_ws.row_dimensions.items():
         d = dst_ws.row_dimensions[idx]
@@ -1446,10 +1541,7 @@ def excel_merge_sheets(folder, files, order, out_name):
             dst = out_wb.create_sheet(title=_sanitize_sheet_title(c["sheet"], used))
             _copy_sheet_content(c["ws"], dst)
 
-        out_name = (out_name or "시트합치기").strip()
-        if not out_name.lower().endswith((".xlsx", ".xlsm")):
-            out_name += ".xlsx"
-        out_path = _unique_path(folder, out_name)
+        out_path = _out_path(folder, out_name, "시트합치기", ".xlsx")
         out_wb.save(out_path)
         return {"output": os.path.basename(out_path),
                 "sheets": len(collected), "files": len(items)}
@@ -1484,32 +1576,32 @@ def excel_consolidate_rows(folder, files, out_name, skip_header=True):
     out_ws.title = "통합"
     total_rows, sheets_used, header_written = 0, 0, False
     try:
-        for fi, (name, path) in enumerate(items):
+        for name, path in items:
             wb = openpyxl.load_workbook(path, read_only=True, data_only=True)
             try:
-                for si, ws in enumerate(wb.worksheets):
+                for ws in wb.worksheets:
                     sheets_used += 1
+                    # 다른 시스템이 내보낸 파일은 '표 크기'가 A1 로만 적혀 있기도 하다. 그대로 믿으면
+                    # 첫 칸만 읽고 나머지를 조용히 버리므로, 실제 들어 있는 칸을 끝까지 읽는다.
+                    ws.reset_dimensions()
                     first = True
                     for row in ws.iter_rows(values_only=True):
+                        if all(v is None for v in row):
+                            continue
                         if first:
                             first = False
                             if skip_header:
-                                # 첫 번째 파일·첫 번째 시트의 헤더만 한 번 기록
-                                if fi == 0 and si == 0 and not header_written:
+                                # 맨 처음 만난 헤더만 한 번 기록 (빈 줄·빈 시트는 건너뛴 뒤)
+                                if not header_written:
                                     out_ws.append(list(row))
                                     header_written = True
                                 continue
-                        if row is None or all(v is None for v in row):
-                            continue
                         out_ws.append(list(row))
                         total_rows += 1
             finally:
                 wb.close()
 
-        out_name = (out_name or "행통합").strip()
-        if not out_name.lower().endswith((".xlsx", ".xlsm")):
-            out_name += ".xlsx"
-        out_path = _unique_path(folder, out_name)
+        out_path = _out_path(folder, out_name, "행통합", ".xlsx")
         out_wb.save(out_path)
         return {"output": os.path.basename(out_path), "rows": total_rows,
                 "files": len(items), "sheets": sheets_used, "header": header_written}
@@ -1876,7 +1968,7 @@ def map_scan(folders, rules):
                 with os.scandir(folder) as it:
                     for entry in it:
                         names.add(entry.name.lower())
-                        if entry.name.startswith("."):
+                        if _is_hidden(entry):
                             continue
                         try:
                             if not entry.is_file():
@@ -1950,7 +2042,7 @@ def pick_folder_native(start=None):
     )
     try:
         out = subprocess.run([sys.executable, "-c", code],
-                             capture_output=True, text=True, timeout=300)
+                             capture_output=True, text=True, errors="replace", timeout=300)
         path = out.stdout.strip().rstrip("/")
         return path.replace("/", os.sep) if out.returncode == 0 and path else None
     except (OSError, subprocess.TimeoutExpired):
@@ -2738,13 +2830,16 @@ const CATEGORIES = {
   "실행·설치":["exe","msi","bat","cmd","apk","dmg"],
 };
 
-let state = {folder:"", files:[], allNames:[], dirs:[], tab:"rename", org:"category",
+let state = {folder:"", files:[], allNames:[], dirs:[], hidden:[], tab:"rename", org:"category",
              preview:[], canUndo:false, perText:{}, nApply:0, nConflict:0,
              pdfOp:"merge", pdfFiles:[], pdfFilesOrig:[], pdfSeq:{}, pdfSelected:new Set(), pdfRanges:{}, keywords:[], mapRules:[],
              mapFolders:[], mapScan:[],
              dirList:[], dirOthers:[], dirFolder:"", dirSel:new Set(), dirNew:{}, dirAnchor:null,
              renameTarget:"files", sortMode:"asc", filesOrig:[], loadedInclude:"", mkMode:"list", mkPlan:null};
 const $ = id => document.getElementById(id);
+const IS_WIN = /Win/.test(navigator.platform);
+// 지금 폴더 안에 있는 항목의 전체 주소
+function pathIn(name){ return state.folder.replace(/[\\/]+$/, "") + (IS_WIN ? "\\" : "/") + name; }
 
 // 서버(이 PC 의 FileForge)가 꺼졌거나 응답이 이상해도 화면이 멈추지 않도록, 실패를 늘 {error} 로 돌려준다.
 const CONN_LOST = "FileForge 프로그램과 연결이 끊겼습니다. FileForge 를 다시 실행해 주세요.";
@@ -2837,8 +2932,8 @@ async function goFolder(path){
   let p = String(path || "").trim().replace(/^"+|"+$/g, "").trim();     // 탐색기 '경로로 복사'의 따옴표
   if(!p) return;
   if(/^[A-Za-z]:$/.test(p)) p += "\\";
-  if(!/^([A-Za-z]:[\\/]|[\\/]{2})/.test(p)){
-    setStatus("C:\\ 로 시작하는 전체 주소를 넣어 주세요.", true); return;
+  if(!(IS_WIN ? /^([A-Za-z]:[\\/]|[\\/]{2})/ : /^\//).test(p)){
+    setStatus(`${IS_WIN ? "C:\\" : "/"} 로 시작하는 전체 주소를 넣어 주세요.`, true); return;
   }
   const prev = state.folder;
   state.folder = p;
@@ -2895,6 +2990,7 @@ async function reload(silent){
   if(res.folder) state.folder = res.folder;
   res.files.forEach(f=>f.excluded=false);
   state.files = res.files; state.allNames = res.allNames; state.dirs = res.dirs || [];
+  state.hidden = res.hidden || [];
   state.filesOrig = res.files;
   state.canUndo = !!res.canUndo; $("btnUndo").disabled = !res.canUndo;
   if(state.sortMode === "manual") state.sortMode = "asc";
@@ -2921,9 +3017,9 @@ function extList(){
 function renderExtChips(){
   const box = $("extChips");
   if(state.renameTarget === "dirs" && state.tab === "rename"){ box.innerHTML = ""; return; }
-  const dirs = new Set(state.dirs), cnt = new Map();
+  const skip = new Set(state.dirs.concat(state.hidden)), cnt = new Map();
   state.allNames.forEach(n=>{
-    if(dirs.has(n)) return;
+    if(skip.has(n)) return;
     const i = n.lastIndexOf("."); if(i <= 0 || i === n.length - 1) return;
     const x = n.slice(i + 1).toLowerCase(); cnt.set(x, (cnt.get(x) || 0) + 1);
   });
@@ -3061,7 +3157,7 @@ function pickOrg(chip){
   $("kwBox").style.display = kw ? "" : "none";
   $("orgHint").style.display = kw ? "none" : "";
   if(kw && state.keywords.length===0){ state.keywords=["",""]; renderKwFields(); }
-  recompute();
+  recompute(); scheduleSave();
 }
 
 // ----- 키워드별 정리: 동적 입력 필드 -----
@@ -3185,11 +3281,16 @@ function scheduleMapScan(){
   clearTimeout(mapScanTimer);
   mapScanTimer = setTimeout(()=>scanMapFolders(), 300);   // 타이핑이 멈추면 다시 계산
 }
+let mapScanToken = 0;
 async function scanMapFolders(){
-  if(!state.mapFolders.length){ renderMapFolders(); return; }
+  clearTimeout(mapScanTimer);
+  const token = ++mapScanToken;
+  if(!state.mapFolders.length){ renderMapFolders(); return true; }
   const res = await api("/api/map_scan", {folders:state.mapFolders, rules:state.mapRules});
+  if(token !== mapScanToken) return false;           // 그 사이 규칙이나 폴더가 바뀌었으면 낡은 답은 버린다
   state.mapScan = res.folders || [];
   renderMapFolders();
+  return true;
 }
 function mapJobs(){
   return (state.mapScan || []).reduce((all, s)=>all.concat(s.jobs || []), []);
@@ -3223,8 +3324,9 @@ function renderMapFolders(){
     : "규칙에 해당하는 파일이 없습니다. 위에 왼쪽·오른쪽 값을 입력하세요.")
     + (nSkip ? ` <span class="warn">이미 있는 이름과 겹치거나 쓸 수 없는 이름 ${nSkip}개는 건너뜁니다 (⚠ 에 마우스를 올리면 이유가 보입니다).</span>` : "");
 }
-function askApplyMap(){
-  const jobs = mapJobs();
+async function askApplyMap(){
+  if(!await scanMapFolders()) return;                // 방금 고친 규칙까지 반영한 뒤 확인받는다
+  const jobs = mapJobs(), folders = state.mapFolders;
   if(!jobs.length) return;
   const sample = jobs.slice(0,5)
     .map(j=>`${esc(j.src)} <span class="hint">→</span> <b>${esc(j.dst)}</b>`).join("<br>");
@@ -3232,13 +3334,11 @@ function askApplyMap(){
     `폴더 <b>${state.mapFolders.length}개</b>에서 <b>${jobs.length}개</b> 파일의 이름을 바꿉니다.<br><br>`
       + sample + (jobs.length > 5 ? `<br><span class="hint">… 외 ${jobs.length-5}개</span>` : "")
       + `<br><br>실행한 뒤 <b>실행 취소</b>로 한 번에 되돌릴 수 있습니다.`,
-    `${jobs.length}개 이름 바꾸기`, applyMapFolders);
+    `${jobs.length}개 이름 바꾸기`, ()=>applyMapFolders(jobs, folders));
 }
-async function applyMapFolders(){
-  const jobs = mapJobs();
-  if(!jobs.length) return;
-  const nFolders = state.mapFolders.length;
-  const res = await api("/api/execute", {folders:state.mapFolders, jobs, mode:"rename"});
+async function applyMapFolders(jobs, folders){
+  const nFolders = folders.length;
+  const res = await api("/api/execute", {folders, jobs, mode:"rename"});
   if(res.error){ setStatus(res.error, true); return; }
   state.canUndo = res.canUndo; $("btnUndo").disabled = !res.canUndo;
   await scanMapFolders();
@@ -3250,15 +3350,15 @@ async function applyMapFolders(){
   addHistory("여러 폴더 이름 변경",
              `폴더 ${nFolders}개 · ${res.done}개 성공`
              + (res.errors.length ? ` · 실패 ${res.errors.length}건` : ""),
-             state.mapFolders[0]);
+             folders[0]);
 }
 
 function removeMapRow(i){
   state.mapRules.splice(i,1);
   if(!state.mapRules.length) state.mapRules.push({a:"", b:""});
-  renderMapFields(); recompute();
+  renderMapFields(); recompute(); scheduleMapScan(); scheduleSave();
 }
-function removeKeyword(i){ state.keywords.splice(i,1); if(!state.keywords.length) state.keywords=[""]; renderKwFields(); recompute(); }
+function removeKeyword(i){ state.keywords.splice(i,1); if(!state.keywords.length) state.keywords=[""]; renderKwFields(); recompute(); scheduleSave(); }
 function addKeyword(){ state.keywords.push(""); renderKwFields(); recompute();
   const f = $("kwFields").querySelectorAll(".field"); if(f.length) f[f.length-1].focus(); }
 
@@ -3412,7 +3512,7 @@ function computePreviewRows(){
     }
   }
   // 충돌 검사: 결과끼리 중복(대소문자 무시) + 폴더에 이미 존재
-  const seen = {};
+  const seen = Object.create(null);
   state.preview.forEach((p,idx)=>{
     if(!p.target) return;
     const k = p.target.toLowerCase();
@@ -3712,10 +3812,11 @@ function onPerTextPaste(e, i){
   const text = (e.clipboardData || window.clipboardData).getData("text");
   if(text && /\r?\n/.test(text)){   // 엑셀 등에서 여러 줄을 붙이면 연속된 행에 한 줄씩 채움
     e.preventDefault();
-    const lines = text.split(/\r?\n/);
+    // 엑셀은 끝에 줄바꿈을 하나 더 붙인다. 그대로 두면 바로 다음 파일의 글자가 지워진다.
+    const lines = text.replace(/\r?\n$/, "").split(/\r?\n/);
     for(let k=0; k<lines.length && i+k<state.files.length; k++)
       state.perText[state.files[i+k].name] = lines[k];
-    recompute();
+    recompute(); scheduleSave();
   }
 }
 let fillState = null;
@@ -3746,7 +3847,7 @@ function onFillUp(){
     for(let i=fillState.lo; i<=fillState.hi; i++)
       state.perText[state.files[i].name] = fillState.value;
     fillState = null;
-    recompute();
+    recompute(); scheduleSave();
   }
 }
 function setStatus(msg, isErr, isHtml){
@@ -3821,7 +3922,12 @@ async function doUndo(){
   const parts = [];
   if(res.restored) parts.push(`${res.restored}개를 원래 자리로 되돌림`);
   if(res.removedDirs) parts.push(`새로 만든 폴더 ${res.removedDirs}개 삭제`);
-  setStatus(`<b>${parts.join(" · ") || "되돌릴 내용이 없습니다"}</b>`, false, true);
+  const bad = (res.errors || []).length;
+  let msg = `<b>${parts.join(" · ") || (bad ? "" : "되돌릴 내용이 없습니다")}</b>`;
+  if(bad) msg += (parts.length ? " · " : "") + `<span class="warn">${bad}개는 되돌리지 못했습니다: ${esc(res.errors[0])}</span>`
+    + (res.retry ? " · 까닭을 해결하고 <b>실행 취소</b>를 한 번 더 누르면 마저 되돌립니다" : "");
+  setStatus(msg, false, true);
+  if(state.mapFolders.length) scanMapFolders();
   if(parts.length) addHistory("실행 취소", parts.join(" · "));
 }
 
@@ -3891,7 +3997,7 @@ function pickMk(chip){
   state.mkMode = chip.dataset.mk;
   document.querySelectorAll("#tab-make .mkpanel").forEach(p=>p.classList.remove("show"));
   const p = $("mk-"+state.mkMode); if(p) p.classList.add("show");
-  savePrefs();
+  savePrefs(); scheduleSave();
   syncFilterRow(); renderExtChips();
   renderMake();
 }
@@ -3961,13 +4067,18 @@ function makePlan(){
       const unit = gv("mkDateUnit","month"), fmt = gv("mkDateFmt","YYYY-MM"), pre = gv("mkDatePre","");
       let d = new Date(from+"T00:00:00"), end = new Date(to+"T00:00:00");
       if(!isNaN(d) && !isNaN(end) && d<=end){
-        const seen = new Set();
-        while(d<=end && tops.length<MK_LIMIT){
+        const seen = new Set(), first = new Date(d);
+        // 이름에 날짜가 안 들어가면 종료일이 속한 달까지 만든다 (1월 15일 ~ 3월 10일 → 1·2·3월)
+        if(unit==="month" && !/DD/.test(fmt)) end = new Date(end.getFullYear(), end.getMonth()+1, 0);
+        for(let i=1; d<=end && tops.length<MK_LIMIT; i++){
           const nm = sanitizePath(pre + mkFmtDate(d, fmt));
           if(nm && !seen.has(nm)){ seen.add(nm); tops.push(nm); }
           if(unit==="day") d.setDate(d.getDate()+1);
           else if(unit==="week") d.setDate(d.getDate()+7);
-          else d.setMonth(d.getMonth()+1);
+          else{      // 1월 31일의 다음 달은 2월 28일. 그냥 한 달을 더하면 3월로 넘어가 2월이 빠진다
+            const Y = first.getFullYear(), M = first.getMonth() + i;
+            d = new Date(Y, M, Math.min(first.getDate(), new Date(Y, M+1, 0).getDate()));
+          }
         }
         if(d<=end) warn = `한 번에 ${MK_LIMIT}개까지만 만듭니다. 기간을 나눠서 실행해 주세요.`;
       }else if(d>end) warn = "종료일이 시작일보다 빠릅니다.";
@@ -3994,8 +4105,9 @@ function makePlan(){
       else if(how==="firstN") key = stem.slice(0, n);
       key = sanitizePath(key);
       if(!key) return;
-      if(!groups.has(key)){ groups.set(key, []); tops.push(key); }
-      groups.get(key).push(f.name);
+      const k = key.toLowerCase();     // 윈도우에서 'ABC' 와 'abc' 는 같은 폴더다
+      if(!groups.has(k)){ groups.set(k, []); tops.push(key); }
+      groups.get(k).push(f.name);
     });
     if(tops.length > MK_LIMIT){ tops = tops.slice(0, MK_LIMIT); warn = `한 번에 ${MK_LIMIT}개까지만 만듭니다.`; }
   }
@@ -4012,7 +4124,7 @@ function makePlan(){
     const full = parent ? parent+"/"+nm : nm;
     dirs.push(full);
     subs.forEach(sb=>dirs.push(full+"/"+sb));
-    const files = groups.get(nm) || [];
+    const files = groups.get(nm.toLowerCase()) || [];
     if(moveOn) files.forEach(fn=>moves.push({src:fn, dst:full+"/"+fn}));
     tree.push({name:nm, full, subs, files,
                exists: !parent && nm.indexOf("/")<0 && dirsLower.has(nm.toLowerCase())});
@@ -4427,9 +4539,8 @@ async function copyDirs(which){
   const list = which === "sel" ? vis.filter(d=>state.dirSel.has(d.name)) : vis;
   if(!list.length){ setStatus(which === "sel" ? "복사할 폴더를 먼저 선택하세요." : "복사할 폴더가 없습니다.", true); return; }
   const full = $("dirFullPath").checked;
-  const base = state.folder.replace(/[\\/]+$/, "") + "\\";
   // 윈도우 줄바꿈으로 — 엑셀·메모장 어디에 붙여도 한 줄에 하나씩 들어간다
-  const text = list.map(d=>full ? base + d.name : d.name).join("\r\n");
+  const text = list.map(d=>full ? pathIn(d.name) : d.name).join("\r\n");
   const ok = await copyText(text);
   setStatus(ok
     ? `<b class="ok">폴더 ${list.length}개의 ${full ? "전체 경로를" : "이름을"} 복사했습니다</b> · 엑셀이나 메모장에 붙여넣으면 한 줄에 하나씩 들어갑니다`
@@ -4522,7 +4633,7 @@ function dirResetAll(){
 }
 function openDirAt(i){
   const d = state.dirList[i]; if(!d) return;
-  openPath(state.folder.replace(/[\\/]+$/, "") + "\\" + d.name);
+  openPath(pathIn(d.name));
 }
 
 // ----- 실행 -----
@@ -4554,7 +4665,7 @@ async function applyDirRenames(jobs){
   const moved = new Map(jobs.filter(j=>!failed.has(j.src)).map(j=>[j.src, j.dst]));
   state.dirSel = new Set([...state.dirSel].map(nm=>moved.get(nm) || nm));
   state.dirNew = keep;
-  await loadDirs();
+  await reload();          // 다른 탭이 쓰는 목록도 함께 새로 읽는다 (안 그러면 '폴더 내용이 바뀌었습니다' 가 잘못 뜬다)
   let msg = `<b class="ok">폴더 ${res.done}개 이름 변경 완료</b> · 실행 취소 가능`;
   if(res.errors.length) msg += ` · <span class="warn">실패 ${res.errors.length}건: ${esc(res.errors[0])}</span>`;
   msg += ` <button class="gobtn" onclick="openFolder()">탐색기로 열기</button>`;
@@ -5148,8 +5259,9 @@ function formatPdfResult(op, res){
 // ── UI 수명 주기: 탭을 닫으면 백그라운드 서버도 함께 종료 ──
 const _TAB_ID = (window.crypto && crypto.randomUUID)
   ? crypto.randomUUID() : (Date.now() + "_" + Math.random());
-let _hbFail = 0;
+let _hbFail = 0, _leaving = false;
 function _heartbeat(){
+  if(_leaving) return;      // 닫히는 화면은 '닫힘' 뒤에 '가려짐'도 알려 온다. 보내면 닫힌 화면이 되살아나 프로그램이 안 꺼진다
   fetch("/api/ping", {method:"POST", headers:{"Content-Type":"application/json"},
                       body:JSON.stringify({tab:_TAB_ID, hidden:document.hidden}), keepalive:true})
     .then(r=>{ if(r.ok){ _hbFail = 0; showConnLost(false); } })
@@ -5168,8 +5280,9 @@ setInterval(_heartbeat, 15000);
 // 다른 창을 보는 동안 브라우저는 이 탭을 재운다(신호가 끊긴다). 가려지는 순간 미리 알려 두면
 // 프로그램이 탭이 닫힌 줄 알고 스스로 꺼지지 않는다. 돌아오면 바로 연결을 확인한다.
 document.addEventListener("visibilitychange", _heartbeat);
-window.addEventListener("pageshow", e=>{ if(e.persisted) _heartbeat(); });
+window.addEventListener("pageshow", e=>{ _leaving = false; if(e.persisted) _heartbeat(); });
 function _bye(){
+  _leaving = true;
   try{ navigator.sendBeacon("/api/quit", JSON.stringify({tab:_TAB_ID})); }catch(e){}
 }
 window.addEventListener("pagehide", _bye);
@@ -5244,12 +5357,21 @@ class Handler(BaseHTTPRequestHandler):
         else:
             self.send_error(404)
 
+    def _from_app(self):
+        """앱 화면이 보낸 요청인지. 브라우저로 연 다른 웹사이트도 이 주소로 요청을 보낼 수는 있어서,
+        가려 받지 않으면 그 사이트가 이 PC 의 파일 이름을 바꿀 수 있다."""
+        host, port = self.headers.get("Host", ""), self.server.server_address[1]
+        return host in (f"{HOST}:{port}", f"localhost:{port}") \
+            and self.headers.get("Origin", "http://" + host) == "http://" + host
+
     def do_POST(self):
         try:
             length = int(self.headers.get("Content-Length", 0))
             body = json.loads(self.rfile.read(length) or b"{}")
         except (ValueError, json.JSONDecodeError):
             return self._json({"error": "잘못된 요청"}, 400)
+        if not self._from_app():
+            return self._json({"error": "FileForge 화면에서 보낸 요청이 아닙니다."}, 403)
 
         # ----- UI 수명 주기: 하트비트 / 닫힘 신호 (파일 작업 LOCK 밖에서 즉시 처리) -----
         if self.path == "/api/ping":
@@ -5257,7 +5379,8 @@ class Handler(BaseHTTPRequestHandler):
             tid = body.get("tab", "")
             with TABS_LOCK:
                 _ARMED = True
-                if tid:
+                # 두 신호가 뒤바뀌어 도착해도, 닫힌 화면이 '가려짐' 신호로 되살아나지 않게 한다
+                if tid and not (tid in CLOSED_TABS and body.get("hidden")):
                     ACTIVE_TABS[tid] = time.time() + (HIDDEN_TTL if body.get("hidden") else HEARTBEAT_TTL)
                     CLOSED_TABS.discard(tid)
             return self._json({"ok": True})
@@ -5342,10 +5465,11 @@ class Handler(BaseHTTPRequestHandler):
                         folder = os.path.dirname(folder)
                     if not os.path.isdir(folder):
                         return self._json({"error": "폴더를 찾을 수 없습니다: " + folder})
-                    files, all_names, dirs = list_files(folder, set(body.get("exts", [])),
-                                                        body.get("include", "files"))
+                    files, all_names, dirs, hidden = list_files(folder, set(body.get("exts", [])),
+                                                                body.get("include", "files"))
                     return self._json({"folder": os.path.normpath(folder), "files": files,
-                                       "allNames": all_names, "dirs": dirs, "canUndo": bool(UNDO_STACK)})
+                                       "allNames": all_names, "dirs": dirs, "hidden": hidden,
+                                       "canUndo": bool(UNDO_STACK)})
 
                 if self.path == "/api/execute":
                     folder = body.get("folder", "")
@@ -5383,6 +5507,7 @@ class Handler(BaseHTTPRequestHandler):
                     restored, errors, removed = undo_last()
                     return self._json({"restored": restored, "errors": errors,
                                        "removedDirs": removed,
+                                       "retry": bool(UNDO_STACK and UNDO_STACK[-1].get("again")),
                                        "canUndo": bool(UNDO_STACK)})
 
                 if self.path == "/api/mkdirs":
@@ -5506,14 +5631,16 @@ def _port_listening(port):
 
 
 def _is_fileforge(port):
-    """그 포트를 쓰는 게 이미 실행 중인 FileForge 인지 확인."""
+    """그 포트를 쓰는 게 이미 실행 중인 같은 버전의 FileForge 인지 확인.
+    (옛 버전이 뒤에 남아 있을 때 그 화면을 열면, 새 버전을 받아도 바뀐 게 없어 보인다)"""
     import http.client            # 이미 켜져 있을 때만 필요해 여기서 불러온다
     conn = None
     try:
         conn = http.client.HTTPConnection(HOST, port, timeout=0.5)
         conn.request("GET", "/api/hello")
         res = conn.getresponse()
-        return res.status == 200 and json.loads(res.read(200) or b"{}").get("app") == "fileforge"
+        info = json.loads(res.read(200) or b"{}")
+        return res.status == 200 and info.get("app") == "fileforge" and info.get("version") == APP_VERSION
     except Exception:
         return False
     finally:
@@ -5599,7 +5726,7 @@ def open_server():
             if _port_listening(port):
                 if _is_fileforge(port):
                     return None, port  # 이미 실행 중 → 그 창을 열어준다
-                continue               # 다른 프로그램이 쓰는 포트 → 건너뛴다
+                continue               # 다른 프로그램이나 옛 버전이 쓰는 포트 → 건너뛴다
             try:
                 # 듣는 프로세스는 없는데 막혔다면 직전 인스턴스의 TIME_WAIT 소켓 탓이다
                 return _ReuseServer((HOST, port), Handler), port
