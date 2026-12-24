@@ -28,7 +28,7 @@ import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 # 새로 배포할 때 이 숫자만 올린다. 화면·exe 속성·파일 이름·배포 페이지에 모두 이 값이 쓰인다.
-APP_VERSION = "25"
+APP_VERSION = "26"
 
 HOST = "127.0.0.1"
 BASE_PORT = 8765          # 여기서부터 비어 있는 포트를 찾는다
@@ -2060,13 +2060,20 @@ h2{font-size:15px;font-weight:600;white-space:nowrap}
 .side,.scroll,.tree,.recent-menu,.thead,.dirhead{scrollbar-width:thin;scrollbar-color:#b9bec9 transparent}
 .empty{padding:40px 20px;color:var(--mute);text-align:center}
 
-/* 시작 화면 */
-#welcome{display:none;flex:1;align-items:center;justify-content:center;padding:32px}
+/* 시작 화면: 폴더를 고르기 전에는 어느 탭에서나 보이고, 아무 데나 눌러도 폴더 선택창이 열린다 */
+#welcome{display:none;flex:1;min-height:0;overflow:auto;padding:32px}
 body.nofolder #welcome{display:flex}
+body.nofolder .stage{cursor:pointer}
+body.nofolder #welcome:hover{background:var(--cloud)}
 body.nofolder .stage>section{display:none!important}
-body.nofolder .work[data-tab="make"] #welcome{display:none}
-body.nofolder .work[data-tab="make"] #mkTreeWrap{display:flex!important}
-.wbox{width:100%;max-width:520px}
+.wbox{width:100%;max-width:520px;margin:auto}
+.wbox .hint{margin-left:12px}
+/* '폴더 만들기'에서 이름을 먼저 적으면, 위에 한 줄로 줄이고 아래에 만들어질 구조를 보여 준다 */
+.work[data-tab="make"] #welcome.slim{flex:none;padding:12px 20px;border-bottom:1px solid var(--hairline-soft)}
+.work[data-tab="make"] #welcome.slim .wbox{display:flex;align-items:center;gap:14px;max-width:none}
+.work[data-tab="make"] #welcome.slim h1{font-size:15px;letter-spacing:0}
+.work[data-tab="make"] #welcome.slim :is(p,.hint,.wrecent){display:none}
+body.nofolder .work[data-tab="make"] #welcome.slim~#mkTreeWrap{display:flex!important}
 .wbox h1{font-size:26px;font-weight:700;letter-spacing:-.02em;line-height:1.3}
 .wbox>p{margin:10px 0 22px;color:var(--mute)}
 .wrecent{margin-top:28px}
@@ -2301,6 +2308,9 @@ body.textcol .col-text{display:block}
   .work,.work[data-tab="dirs"]{display:block}
   .side{border-right:0;border-bottom:1px solid var(--hairline-soft);overflow:visible}
   .stage,.stage>section{display:block}
+  body.nofolder .work{display:flex;flex-direction:column}      /* 폴더 고르기가 설정 아래로 밀려나지 않게 */
+  body.nofolder .stage{display:contents}
+  body.nofolder #welcome{order:-1;flex:none}
   .scroll,.tree{overflow:visible}
   .section-head,.thead,.frow,.pdfrow,.dirhead,.dirrow,.dirbar{padding-left:16px;padding-right:16px}
   .prev-tools{margin-left:0}
@@ -2621,7 +2631,7 @@ body.textcol .col-text{display:block}
   <div id="welcome"><div class="wbox">
     <h1>작업할 폴더를 골라 주세요</h1>
     <p>실행하기 전에는 어떤 파일도 바뀌지 않고, 이름 변경과 폴더 정리는 실행한 뒤에도 한 번에 되돌릴 수 있습니다.</p>
-    <button class="btn btn-primary btn-lg" onclick="pickFolder()">폴더 선택</button>
+    <button class="btn btn-primary btn-lg" onclick="pickFolder()">폴더 선택</button><span class="hint">이 화면 아무 곳이나 눌러도 됩니다</span>
     <div class="wrecent" id="wRecent"></div>
   </div></div>
 
@@ -2849,9 +2859,11 @@ function syncFolderBar(){
   $("btnOpen").disabled = $("btnReload").disabled = !on;
   if(!on){ $("heroPath").textContent = ""; renderWelcome(); }
 }
+let welcomeHtml = "";
 function renderWelcome(){
   const list = recentFolders(5);
-  $("wRecent").innerHTML = list.length ? "<h3>최근에 쓴 폴더</h3>" + recentRows(list) : "";
+  const h = list.length ? "<h3>최근에 쓴 폴더</h3>" + recentRows(list) : "";
+  if(h !== welcomeHtml) $("wRecent").innerHTML = welcomeHtml = h;   // 누르는 도중에 줄이 새로 만들어지면 클릭이 빗나간다
 }
 
 let reloadTimer;
@@ -2875,9 +2887,8 @@ async function reload(silent){
   const res = await api("/api/list",{folder:state.folder, exts, include});
   if(token !== listToken) return;            // 더 새 요청이 있으면 이 답은 버린다
   if(res.error){
-    if(silent && res.error !== CONN_LOST){   // 시작할 때 되살린 폴더가 없어졌을 뿐이니 부드럽게 안내
+    if(silent && res.error !== CONN_LOST){   // 시작할 때 되살린 폴더가 없어졌을 뿐이니 부드럽게 안내 (init)
       state.folder = ""; syncFolderBar();
-      setStatus("이전에 쓰던 폴더를 찾을 수 없습니다. 위쪽 <b>폴더 선택</b>으로 다시 지정해 주세요.", false, true);
     }else setStatus(res.error, true);
     return res.error;
   }
@@ -3008,14 +3019,14 @@ async function switchTab(tab){
 }
 
 // 이름 변경 대상(파일/폴더) 전환
-async function onTargetChange(){
+async function onTargetChange(silent){
   state.renameTarget = $("renameTarget").value;
   const dirsOnly = state.renameTarget === "dirs";
   $("extFilter").disabled = dirsOnly;                       // 폴더는 확장자가 없음
   $("extFilter").placeholder = dirsOnly ? "폴더는 확장자 없음" : "확장자 (jpg, png)";
   syncSegs();
   savePrefs();
-  if(state.folder) await reload(); else recompute();
+  if(state.folder) await reload(silent); else recompute();
 }
 
 function allRulesOff(){
@@ -3581,9 +3592,10 @@ function render(){
   const box = $("rows");
   if(!state.files.length){
     rowEls = [];
-    box.innerHTML = '<div class="empty">조건에 맞는 파일이 없습니다.</div>';
+    const none = state.folder && !state.loadedInclude ? "폴더를 읽는 중…" : "조건에 맞는 파일이 없습니다";
+    box.innerHTML = `<div class="empty">${none}</div>`;
     $("btnRun").disabled = true; setRunLabel(0); syncViewSeg();
-    setStatus(state.folder ? "조건에 맞는 파일이 없습니다" : "폴더를 먼저 골라 주세요"); return;
+    setStatus(state.folder ? none : "폴더를 먼저 골라 주세요"); return;
   }
   if(rowEls.length === state.files.length && box.contains(rowEls[0].el)){
     rowEls.forEach((r, i)=>{
@@ -3865,8 +3877,11 @@ function toggleRecent(e){
 document.addEventListener("click", e=>{
   const go = e.target.closest("[data-go]"), op = e.target.closest("[data-open]");
   if(op){ openPath(op.dataset.open); return; }
+  const menuOpen = document.querySelector(".recent-menu.show");
   closeMenus();                        // 바깥을 클릭하면 닫는다
-  if(go) goFolder(go.dataset.go);
+  if(go){ goFolder(go.dataset.go); return; }
+  // 폴더를 고르기 전에는 오른쪽 화면 아무 데나 눌러도 폴더 선택창을 연다 (메뉴를 닫으려던 클릭은 빼고)
+  if(!state.folder && !menuOpen && e.target.closest(".stage") && !e.target.closest("button,.recent-row")) pickFolder();
 }, true);
 
 // ================= 폴더 만들기 =================
@@ -4011,6 +4026,7 @@ function renderMake(){
   state.mkPlan = plan;
   const el = $("mkTree"), info = $("mkInfo");
   const runBtn = $("btnRun");
+  $("welcome").classList.toggle("slim", plan.tree.length > 0);
   if(!plan.tree.length && !plan.dirs.length){
     el.innerHTML = '<div class="empty">'
       + (state.mkMode==="fromfiles"
@@ -4684,18 +4700,20 @@ async function init(){
   document.addEventListener("change", scheduleSave);
 
   const startup = async ()=>{
-    onTargetChange();                                  // 확장자 필터 활성/비활성 반영
-    if(pref && pref.folder){ state.folder = pref.folder; await reload(true); }
+    await onTargetChange(true);                        // 확장자 필터 활성/비활성 반영 · 지난 폴더 읽기
     if(pref && pref.tab && pref.tab !== "rename") await switchTab(pref.tab);
-    else recompute();
     doSave();
   };
 
   // 예전에는 켤 때마다 '이어서 하시겠습니까?' 를 물었다. 바로 이어 주고, 원하면 비울 수 있게 한다.
   const resume = draftHasContent(draft);
   if(resume) applyDraft(draft);
-  syncFolderBar(); syncSegs(); syncFilterRow(); setRunLabel(0);
+  // 지난 폴더를 읽기 전에 먼저 정해 둔다. 그러지 않으면 '폴더 선택' 화면이 잠깐 떴다가 사라진다.
+  if(pref && pref.folder) state.folder = pref.folder;
+  syncFolderBar(); syncSegs(); syncFilterRow(); recompute();
   await startup();
+  if(pref && pref.folder && !state.folder)
+    setStatus("지난번에 쓰던 폴더를 찾을 수 없습니다. 폴더를 다시 골라 주세요: " + pref.folder);
   if(resume) toast("지난번에 입력한 규칙과 목록을 그대로 불러왔습니다.", "비우고 새로 시작", resetDraft);
 
   // 탐색기에서 파일을 바꾸고 돌아오면 알려 준다. 고르던 것이 풀리지 않게 자동으로 바꾸지는 않는다.
