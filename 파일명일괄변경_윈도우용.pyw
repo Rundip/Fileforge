@@ -29,7 +29,7 @@ import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 # 새로 배포할 때 이 숫자만 올린다. 화면·exe 속성·파일 이름·배포 페이지에 모두 이 값이 쓰인다.
-APP_VERSION = "26"
+APP_VERSION = "27"
 
 HOST = "127.0.0.1"
 BASE_PORT = 8765          # 여기서부터 비어 있는 포트를 찾는다
@@ -38,7 +38,26 @@ BASE_PORT = 8765          # 여기서부터 비어 있는 포트를 찾는다
 
 UNDO_STACK = []  # [{"moves": [(현재경로, 이전경로)], "dirs": [생성폴더]}]
 LOCK = threading.Lock()   # 파일을 바꾸는 일·변환은 한 번에 하나씩만
-JOB = None                # 지금 LOCK 을 쥔 작업 {"path", "since"}
+JOB = None                # 지금 LOCK 을 쥔 작업 {"path", "since", "id", "prog": (0~1, 설명)}
+
+
+def _prog(ratio, text=""):
+    """지금 하는 작업이 얼마나 됐는지 적어 둔다. 화면의 게이지가 읽어 간다."""
+    job = JOB
+    if job:
+        job["prog"] = (min(ratio, 1.0), text)
+
+
+def _at(k, n, part=0.0, text="", scale=1.0):
+    """n개 중 k개를 마쳤고, 지금 것은 part(0~1)만큼 됐다.
+    text 는 하나만 처리할 때 개수 대신 보여 줄 설명, scale 은 뒤에 저장 단계가 남아 있을 때 여기까지의 비중."""
+    if n:
+        _prog((k + part) / n * scale, f"{k:,}/{n:,}개" if n > 1 else text)
+
+
+def _half(k, n):
+    """n개를 두 번에 나눠 처리할 때(임시 이름 → 새 이름), 2n 번 가운데 k 번을 마쳤다."""
+    _at(k // 2, n, k % 2 / 2)
 
 
 # ---------------- UI 수명 주기 (탭 닫으면 서버·프로세스 완전 종료) ----------------
@@ -84,6 +103,7 @@ def notify_shell_change(paths):
     파이썬의 os.rename/shutil.move 등은 셸에 알림을 보내지 않아서, 알림 없이는
     탐색기가 한동안 옛 목록을 그대로 보여줄 수 있다(수동 F5 필요). SHChangeNotify
     로 해당 폴더가 바뀌었음을 알려 자동 새로고침되게 한다. (Windows 전용)"""
+    _prog(0.999, "마무리하는 중")
     if os.name != "nt":
         return
     try:
@@ -279,7 +299,8 @@ def execute_jobs(folder, jobs, mode, folders=None):
     batch, made_dirs, errors = [], [], []
     strays = []                 # 원래 이름으로 돌려놓지 못한 것 [(지금 경로, 원래 경로)]
     if mode == "organize":
-        for src, dst in resolved:
+        for k, (src, dst) in enumerate(resolved):
+            _at(k, len(resolved))
             try:
                 if os.path.exists(dst):
                     errors.append(f"{os.path.basename(src)}: 대상에 이미 존재함")
@@ -314,7 +335,8 @@ def execute_jobs(folder, jobs, mode, folders=None):
                 why += f" ('{os.path.basename(left)}' 이름으로 남겨 두었습니다)"
             errors.append(f"{name}: {why}")
 
-        for src, dst in resolved:
+        for k, (src, dst) in enumerate(resolved):
+            _half(k, len(resolved))
             tmp = _tmp_name(src, "tmp")
             try:
                 os.rename(src, tmp)
@@ -328,7 +350,8 @@ def execute_jobs(folder, jobs, mode, folders=None):
                     raise RuntimeError(f"이름 변경 실패 ({failed})")
                 raise RuntimeError(f"이름 변경 실패 — 모두 원복했습니다. ({failed})")
             temps.append((tmp, src, dst))
-        for tmp, src, dst in temps:
+        for k, (tmp, src, dst) in enumerate(temps):
+            _half(len(temps) + k, len(temps))
             if os.path.exists(dst):
                 put_back(tmp, src, "대상에 이미 존재함")
                 continue
@@ -361,7 +384,9 @@ def undo_last():
     # 들어가 버리고, 파일이면 덮어써서 내용이 사라졌다. 그래서 실행할 때처럼 두 단계로 한다:
     # ① 모두 임시 이름으로 옮겨 자리를 비우고 ② 원래 이름으로 돌려놓는다.
     temps, failed = [], []
-    for cur, old in reversed(last["moves"]):
+    n = len(last["moves"])
+    for k, (cur, old) in enumerate(reversed(last["moves"])):
+        _half(k, n)
         tmp = _tmp_name(cur, "undo")
         try:
             os.rename(cur, tmp)
@@ -370,7 +395,8 @@ def undo_last():
             failed.append((cur, old))
             errors.append(f"{os.path.basename(cur)}: {_why(e)}")
     restored = 0
-    for tmp, cur, old in temps:
+    for k, (tmp, cur, old) in enumerate(temps):
+        _half(n + k, n)
         try:
             os.makedirs(os.path.dirname(old), exist_ok=True)
             if os.path.exists(old):
@@ -419,7 +445,9 @@ def make_dirs(folder, names, moves=None):
     created_dirs = []   # 실제로 새로 만들어진 모든 폴더(중간 경로 포함) — 실행 취소용
     made, skipped, errors = 0, [], []
 
-    for rel in names:
+    total = len(names) + len(moves or [])
+    for k, rel in enumerate(names):
+        _at(k, total)
         rel = (rel or "").strip().strip("/\\")
         if not rel:
             continue
@@ -447,7 +475,8 @@ def make_dirs(folder, names, moves=None):
             errors.append(f"{rel}: {e}")
 
     move_batch = []
-    for m in (moves or []):
+    for k, m in enumerate(moves or []):
+        _at(len(names) + k, total)
         src_name = m.get("src", "")
         if os.sep in src_name or "/" in src_name or src_name in (".", ".."):
             errors.append(f"잘못된 파일명: {src_name}")
@@ -839,24 +868,24 @@ def pdf_merge(folder, files, order, out_name, ranges=None):
     repaired = []          # 구조가 깨져 자동 복구한 파일 목록
     # ExitStack: 복구용 임시본을 병합이 끝날 때까지 살려두고 마지막에 한꺼번에 정리한다
     with contextlib.ExitStack() as stack:
-        for name, path in items:
+        for k, (name, path) in enumerate(items):
+            _at(k, len(items), scale=0.85)
             try:
                 reader, was_fixed = stack.enter_context(open_pdf(path, name))
                 if was_fixed:
                     repaired.append(name)
                 sel = _parse_page_ranges(ranges.get(name), len(reader.pages), name)
                 if sel is None:
-                    for page in reader.pages:
-                        writer.add_page(page)
-                        total_pages += 1
-                else:
-                    for idx in sel:
-                        writer.add_page(reader.pages[idx])
-                        total_pages += 1
+                    sel = range(len(reader.pages))
+                for i, idx in enumerate(sel):
+                    _at(k, len(items), i / len(sel), scale=0.85)
+                    writer.add_page(reader.pages[idx])
+                    total_pages += 1
             except RuntimeError:
                 raise  # 페이지 범위 오류·암호 안내 등은 그대로 전달
             except Exception as e:
                 raise RuntimeError(f"{name} 읽기 실패: {e}")
+    _prog(0.85, "저장하는 중")
     with open(out_path, "wb") as fh:
         writer.write(fh)
     return {"output": os.path.basename(out_path), "count": len(items),
@@ -888,6 +917,7 @@ def pdf_split(folder, file, pages_per):
         for idx, start in enumerate(range(0, total, pages_per), 1):
             writer = pypdf.PdfWriter()
             end = min(start + pages_per, total)
+            _prog(start / total, f"{start:,}/{total:,}쪽")
             for p in range(start, end):
                 writer.add_page(reader.pages[p])
             part = os.path.join(outdir, f"{base}_{idx:03d}_p{start + 1}-{end}.pdf")
@@ -916,8 +946,10 @@ def pdf_delete_pages(folder, file, spec):
         if not keep:
             raise RuntimeError("모든 페이지를 삭제할 수는 없습니다. 최소 1페이지는 남겨야 합니다.")
         writer = pypdf.PdfWriter()
-        for i in keep:
+        for k, i in enumerate(keep):
+            _prog(k / len(keep) * 0.85, f"{k:,}/{len(keep):,}쪽")
             writer.add_page(reader.pages[i])
+        _prog(0.85, "저장하는 중")
         base, ext = os.path.splitext(os.path.basename(path))
         out_path = _unique_path(folder, f"{base}_페이지삭제{ext}")
         with open(out_path, "wb") as fh:
@@ -962,7 +994,8 @@ def images_to_pdf(folder, files, order, out_name):
     out_path = _out_path(folder, out_name, "이미지병합", ".pdf")
     # 한 장씩 PDF 로 만들어 이어 붙인다. 모두 펼쳐 들고 있으면 휴대폰 사진 100장에 메모리가 3GB 넘게 든다.
     writer = pypdf.PdfWriter()
-    for name, path in items:
+    for k, (name, path) in enumerate(items):
+        _at(k, len(items), scale=0.95)
         try:
             for im in _frames(path):
                 page = io.BytesIO()
@@ -970,6 +1003,7 @@ def images_to_pdf(folder, files, order, out_name):
                 writer.append(page)
         except Exception as e:
             raise RuntimeError(f"{name} 열기 실패: {e}")
+    _prog(0.95, "저장하는 중")
     with open(out_path, "wb") as fh:
         writer.write(fh)
     return {"output": os.path.basename(out_path), "count": len(items)}
@@ -992,9 +1026,9 @@ def pdf_to_images(folder, files, fmt, dpi):
         raise RuntimeError("PDF 파일을 선택하세요.")
     results = []
     total = 0
-    for name, path in items:
+    for k, (name, path) in enumerate(items):
         try:
-            count = len(_pdf_pages_to_images(path, folder, ext, save_fmt, dpi))
+            count = len(_pdf_pages_to_images(path, folder, ext, save_fmt, dpi, (k, len(items))))
             total += count
             results.append({"name": name, "count": count})
         except Exception as e:
@@ -1014,8 +1048,9 @@ def _save_image_as(im, out_path, save_fmt):
         im.save(out_path, "PNG")
 
 
-def _pdf_pages_to_images(path, folder, ext, save_fmt, dpi):
+def _pdf_pages_to_images(path, folder, ext, save_fmt, dpi, at):
     """PDF 한 개의 모든 페이지를 이미지로 저장하고 저장된 파일명 목록 반환.
+    at 은 (몇 번째 파일, 전체 파일 수) — 진행률을 알리는 데 쓴다.
     이름은 원본 그대로, 여러 페이지면 이름_1, 이름_2… 로 저장."""
     fitz = ensure_pkg("fitz", "pymupdf")
     from PIL import Image
@@ -1029,6 +1064,7 @@ def _pdf_pages_to_images(path, folder, ext, save_fmt, dpi):
         width = len(str(n))          # 페이지 번호 자릿수 (예: 12페이지 → 2자리)
         mat = fitz.Matrix(dpi / 72.0, dpi / 72.0)   # 72dpi 기준 확대 배율
         for i in range(n):
+            _at(*at, i / n, f"{i:,}/{n:,}쪽")
             pix = doc.load_page(i).get_pixmap(matrix=mat, alpha=False)
             im = Image.frombytes("RGB", (pix.width, pix.height), pix.samples)
             out_name = f"{base}.{ext}" if n == 1 else f"{base}_{str(i + 1).zfill(width)}.{ext}"
@@ -1071,10 +1107,11 @@ def images_convert(folder, files, fmt, dpi=150):
         heif.register_heif_opener()
     results = []
     ok = 0
-    for name, path in items:
+    for k, (name, path) in enumerate(items):
+        _at(k, len(items))
         try:
             if path.lower().endswith(".pdf"):
-                outs = _pdf_pages_to_images(path, folder, f, save_fmt, dpi)
+                outs = _pdf_pages_to_images(path, folder, f, save_fmt, dpi, (k, len(items)))
             else:
                 base = os.path.splitext(os.path.basename(path))[0]
                 outs = []
@@ -1099,7 +1136,8 @@ def compress_pdf(folder, files, level):
         raise RuntimeError("PDF 파일을 선택하세요.")
     gs = find_gs()
     results = []
-    for name, path in items:
+    for k, (name, path) in enumerate(items):
+        _at(k, len(items))
         base, ext = os.path.splitext(name)
         out_path = _unique_path(folder, f"{base}_압축{ext}")
         before = os.path.getsize(path)
@@ -1121,7 +1159,9 @@ def compress_pdf(folder, files, level):
                         writer.add_page(page)
                     # compress_content_streams()는 PdfWriter에 속한 페이지에만 호출 가능
                     # (최신 pypdf에서 reader 페이지에 직접 호출하면 ValueError 발생)
-                    for page in writer.pages:
+                    n = len(writer.pages)
+                    for i, page in enumerate(writer.pages):
+                        _at(k, len(items), 0.1 + 0.85 * i / n, f"{i:,}/{n:,}쪽")
                         page.compress_content_streams()
                     with open(out_path, "wb") as fh:
                         writer.write(fh)
@@ -1144,7 +1184,8 @@ def excel_to_pdf(folder, files):
     if not items:
         raise RuntimeError("엑셀 파일을 선택하세요.")
     results = []
-    for name, path in items:
+    for k, (name, path) in enumerate(items):
+        _at(k, len(items))
         try:
             with tempfile.TemporaryDirectory() as td:
                 r = subprocess.run([soffice, "--headless", "--convert-to", "pdf", "--outdir", td, path],
@@ -1293,14 +1334,17 @@ def hwp_to_pdf(folder, files):
     if not items:
         raise RuntimeError("한글 파일(.hwp·.hwpx·.hwt·.hwtx)을 선택하세요.")
 
+    _prog(0, "한글을 여는 중")
     hwp = find_hwp_com()
     if hwp is not None:
         results = []
         try:
-            for name, path in items:
+            for k, (name, path) in enumerate(items):
+                _at(k, len(items), 0.05, "문서를 읽는 중")
                 try:
                     out_path = _unique_path(folder, os.path.splitext(name)[0] + ".pdf")
                     hwp.Open(path, "", "forceopen:true")
+                    _at(k, len(items), 0.5, "PDF 로 저장하는 중")
                     if _hwp_save_pdf(hwp, out_path):
                         results.append({"name": name, "output": os.path.basename(out_path)})
                     else:
@@ -1325,7 +1369,8 @@ def hwp_to_pdf(folder, files):
                            "· 한글이 설치돼 있으면 자동으로 사용합니다.\n"
                            "· 없으면 https://www.libreoffice.org/download 에서 LibreOffice(무료)를 설치한 뒤 다시 시도하세요.")
     results = []
-    for name, path in items:
+    for k, (name, path) in enumerate(items):
+        _at(k, len(items))
         try:
             with tempfile.TemporaryDirectory() as td:
                 r = subprocess.run([soffice, "--headless", "--convert-to", "pdf", "--outdir", td, path],
@@ -1394,7 +1439,8 @@ def _word_error(e):
 def _soffice_to_pdf(folder, items, soffice, fail_msg):
     """LibreOffice 로 파일마다 PDF 를 만들어 folder 에 저장하고 결과 목록을 돌려준다."""
     results = []
-    for name, path in items:
+    for k, (name, path) in enumerate(items):
+        _at(k, len(items))
         try:
             with tempfile.TemporaryDirectory() as td:
                 r = subprocess.run([soffice, "--headless", "--convert-to", "pdf", "--outdir", td, path],
@@ -1420,11 +1466,13 @@ def word_to_pdf(folder, files):
     if not items:
         raise RuntimeError("워드 파일(.docx·.doc 등)을 선택하세요.")
 
+    _prog(0, "워드를 여는 중")
     word = find_word_com()
     if word is not None:
         results = []
         try:
-            for name, path in items:
+            for k, (name, path) in enumerate(items):
+                _at(k, len(items), 0.05, "문서를 읽는 중")
                 doc = None
                 try:
                     out_path = _unique_path(folder, os.path.splitext(name)[0] + ".pdf")
@@ -1433,6 +1481,7 @@ def word_to_pdf(folder, files):
                     doc = word.Documents.Open(path, ConfirmConversions=False, ReadOnly=True,
                                               AddToRecentFiles=False, PasswordDocument="fileforge-no-pw",
                                               Visible=False, NoEncodingDialog=True)
+                    _at(k, len(items), 0.5, "PDF 로 저장하는 중")
                     doc.ExportAsFixedFormat(out_path, 17)          # 17 = PDF
                     if os.path.exists(out_path):
                         results.append({"name": name, "output": os.path.basename(out_path)})
@@ -1508,6 +1557,26 @@ def _copy_sheet_content(src_ws, dst_ws):
         dst_ws.sheet_state = src_ws.sheet_state
 
 
+def _save_book(wb, path, start):
+    """엑셀 파일로 저장한다. 큰 표는 저장이 전체 시간의 절반이라, 적은 줄 수로 진행률(start~1)을 알린다."""
+    from openpyxl.worksheet import _writer
+    total = sum(ws.max_row for ws in wb.worksheets) or 1
+    kind, done = _writer.WorksheetWriter, 0
+    plain = kind.write_row
+
+    def counted(self, *args):
+        nonlocal done
+        done += 1
+        _prog(start + (0.98 - start) * min(done / total, 1), "저장하는 중")
+        return plain(self, *args)
+    _prog(start, "저장하는 중")
+    kind.write_row = counted            # 변환은 한 번에 하나씩만 하므로 잠깐 바꿔 끼워도 된다
+    try:
+        wb.save(path)
+    finally:
+        kind.write_row = plain
+
+
 def excel_merge_sheets(folder, files, order, out_name):
     """선택한 엑셀 파일들의 모든 시트를 하나의 새 워크북으로 모은다.
     order: asc/desc(시트 이름 기준) 또는 file(파일·시트 원래 순서)."""
@@ -1518,7 +1587,8 @@ def excel_merge_sheets(folder, files, order, out_name):
 
     collected, opened = [], []
     try:
-        for name, path in items:
+        for k, (name, path) in enumerate(items):
+            _at(k, len(items), text="파일을 읽는 중", scale=0.45)
             try:
                 wb = openpyxl.load_workbook(path)
             except Exception as e:
@@ -1537,12 +1607,13 @@ def excel_merge_sheets(folder, files, order, out_name):
         out_wb = openpyxl.Workbook()
         out_wb.remove(out_wb.active)
         used = set()
-        for c in collected:
+        for k, c in enumerate(collected):
+            _prog(0.45 + 0.15 * k / len(collected), f"시트 {k:,}/{len(collected):,}")
             dst = out_wb.create_sheet(title=_sanitize_sheet_title(c["sheet"], used))
             _copy_sheet_content(c["ws"], dst)
 
         out_path = _out_path(folder, out_name, "시트합치기", ".xlsx")
-        out_wb.save(out_path)
+        _save_book(out_wb, out_path, 0.6)
         return {"output": os.path.basename(out_path),
                 "sheets": len(collected), "files": len(items)}
     finally:
@@ -1576,16 +1647,20 @@ def excel_consolidate_rows(folder, files, out_name, skip_header=True):
     out_ws.title = "통합"
     total_rows, sheets_used, header_written = 0, 0, False
     try:
-        for name, path in items:
+        for k, (name, path) in enumerate(items):
+            _at(k, len(items), text="파일을 읽는 중", scale=0.5)
             wb = openpyxl.load_workbook(path, read_only=True, data_only=True)
             try:
-                for ws in wb.worksheets:
+                for si, ws in enumerate(wb.worksheets):
                     sheets_used += 1
+                    rows = max(ws.max_row or 0, 1)       # 진행률 어림에만 쓴다
                     # 다른 시스템이 내보낸 파일은 '표 크기'가 A1 로만 적혀 있기도 하다. 그대로 믿으면
                     # 첫 칸만 읽고 나머지를 조용히 버리므로, 실제 들어 있는 칸을 끝까지 읽는다.
                     ws.reset_dimensions()
                     first = True
-                    for row in ws.iter_rows(values_only=True):
+                    for ri, row in enumerate(ws.iter_rows(values_only=True)):
+                        if rows > 1:
+                            _at(k, len(items), (si + min(ri / rows, 1)) / len(wb.worksheets), "파일을 읽는 중", 0.5)
                         if all(v is None for v in row):
                             continue
                         if first:
@@ -1602,7 +1677,7 @@ def excel_consolidate_rows(folder, files, out_name, skip_header=True):
                 wb.close()
 
         out_path = _out_path(folder, out_name, "행통합", ".xlsx")
-        out_wb.save(out_path)
+        _save_book(out_wb, out_path, 0.5)
         return {"output": os.path.basename(out_path), "rows": total_rows,
                 "files": len(items), "sheets": sheets_used, "header": header_written}
     finally:
@@ -2346,8 +2421,18 @@ body.textcol .col-text{display:block}
 .dirrow:hover .diropen,.diropen:focus{opacity:1}
 
 /* ===== 실행 줄 ===== */
-.actionbar{flex:none;display:flex;align-items:center;gap:8px;padding:10px 20px;min-height:62px;
+.actionbar{position:relative;flex:none;display:flex;align-items:center;gap:8px;padding:10px 20px;min-height:62px;
   background:var(--canvas);border-top:1px solid var(--hairline);z-index:5}
+/* 진행 게이지: 실행 줄 위쪽 선을 따라 차오르고, 끝나면 서서히 사라진다. 자리를 차지하지 않아 화면이 밀리지 않는다 */
+.gauge{position:absolute;left:0;right:0;top:-1px;height:5px;overflow:hidden;background:var(--hairline-soft);
+  visibility:hidden;opacity:0;transition:opacity .8s,visibility 0s .8s}
+.gauge.show{visibility:visible;opacity:1;transition:none}
+.gauge i{display:block;position:relative;overflow:hidden;width:0;height:100%;background:var(--success);border-radius:0 3px 3px 0;transition:width .25s linear}
+.gauge.show i::after{content:"";position:absolute;inset:0;background:linear-gradient(90deg,transparent,rgba(255,255,255,.5),transparent);
+  animation:sheen 1.6s linear infinite}
+.gauge.show.wait i{width:28%!important;border-radius:3px;transition:none;animation:sweep 1.5s ease-in-out infinite}
+@keyframes sheen{from{transform:translateX(-100%)}to{transform:translateX(100%)}}
+@keyframes sweep{from{transform:translateX(-100%)}to{transform:translateX(358%)}}
 .status{flex:1;min-width:0;color:var(--charcoal);overflow-wrap:anywhere}
 .work[data-tab="pdf"]~.actionbar #btnRun,.work[data-tab="pdf"]~.actionbar #btnUndo,
 .work:not([data-tab="pdf"])~.actionbar #pdfRun{display:none}
@@ -2418,7 +2503,10 @@ body.textcol .col-text{display:block}
   .actionbar .status{flex-basis:100%}
   .actionbar kbd{display:none}
 }
-@media (prefers-reduced-motion:reduce){*{transition:none!important}}
+@media (prefers-reduced-motion:reduce){
+  *,*::after{transition:none!important;animation:none!important}
+  .gauge:not(.show){transition:opacity .8s,visibility 0s .8s!important}      /* 움직임이 아니라 옅어지는 것이라 남긴다 */
+}
 </style>
 </head>
 <body class="nofolder">
@@ -2798,6 +2886,7 @@ body.textcol .col-text{display:block}
 </div>
 
 <div class="actionbar">
+  <div class="gauge" id="gauge" role="progressbar" aria-label="작업 진행률" aria-valuemin="0" aria-valuemax="100"><i id="gaugeBar"></i></div>
   <span class="status" id="statusBar" role="status"></span>
   <button class="btn btn-secondary btn-lg" id="btnUndo" onclick="doUndo()" disabled>실행 취소<kbd>Ctrl+Z</kbd></button>
   <button class="btn btn-primary btn-lg" id="btnRun" onclick="askExecute()" disabled></button>
@@ -3338,7 +3427,7 @@ async function askApplyMap(){
 }
 async function applyMapFolders(jobs, folders){
   const nFolders = folders.length;
-  const res = await api("/api/execute", {folders, jobs, mode:"rename"});
+  const res = await work("여러 폴더 이름 변경", "/api/execute", {folders, jobs, mode:"rename"});
   if(res.error){ setStatus(res.error, true); return; }
   state.canUndo = res.canUndo; $("btnUndo").disabled = !res.canUndo;
   await scanMapFolders();
@@ -3856,6 +3945,57 @@ function setStatus(msg, isErr, isHtml){
   el.style.color = isErr ? "var(--sale)" : "";
 }
 
+// ----- 진행 게이지 -----
+let workSeq = 0, gaugeTimer;
+function gaugeStart(){
+  const g = $("gauge"), bar = $("gaugeBar");
+  clearTimeout(gaugeTimer);
+  bar.style.transition = "none"; bar.style.width = "0";      // 앞 작업의 100% 에서 줄어드는 모습이 보이지 않게
+  g.className = "gauge show wait"; g.removeAttribute("aria-valuenow");
+  void bar.offsetWidth; bar.style.transition = "";
+}
+function gaugeSet(ratio){
+  const g = $("gauge"), pct = Math.floor(ratio * 100);
+  g.classList.toggle("wait", !pct);        // 아직 얼마나 됐는지 모르면 좌우로 흐르기만 한다
+  $("gaugeBar").style.width = ratio * 100 + "%";
+  if(pct) g.setAttribute("aria-valuenow", pct);
+}
+function gaugeEnd(ok){
+  if(ok) gaugeSet(1);
+  clearTimeout(gaugeTimer);
+  gaugeTimer = setTimeout(()=>$("gauge").classList.remove("show"), ok ? 600 : 0);     // 다 찬 모습을 잠깐 보여 준 뒤 사라진다
+}
+
+// 파일을 바꾸거나 변환하는 일을 시키고, 끝날 때까지 얼마나 됐는지 게이지와 글로 보여 준다.
+async function work(name, path, body, slowHint){
+  const mine = ++workSeq, job = _TAB_ID + "-" + mine, t0 = Date.now();
+  let ratio = 0, text = "", over = false;
+  const show = ()=>{
+    const s = Math.round((Date.now() - t0) / 1000), pct = Math.floor(ratio * 100);
+    const msg = `${name} 처리 중… ` + [pct ? pct + "%" : "", text, s + "초"].filter(Boolean).join(" · ")
+      + (s < 60 ? "" : " · " + (slowHint || "너무 오래 걸리면 오른쪽 위 '앱 새로고침'으로 멈출 수 있습니다"));
+    if($("statusBar").textContent !== msg) setStatus(msg);
+    gaugeSet(ratio);
+  };
+  gaugeStart(); show();
+  (async ()=>{
+    for(;;){
+      await new Promise(r=>setTimeout(r, 200));
+      if(over || mine !== workSeq) return;            // 그 사이 다른 작업을 시켰으면 게이지는 그 작업 것이다
+      try{
+        const p = await (await fetch("/api/progress?job=" + job, {signal:AbortSignal.timeout(2000)})).json();
+        if(p.ratio >= ratio){ ratio = p.ratio; text = p.text; }
+      }catch(e){}
+      if(over || mine !== workSeq) return;
+      show();
+    }
+  })();
+  const res = await api(path, {...body, job});
+  over = true;
+  if(mine === workSeq) gaugeEnd(!res.error);
+  return res;
+}
+
 // 확인 창 (제목·본문·버튼 문구를 상황에 맞게 바꿔 쓴다)
 function showDialog(title, bodyHtml, okLabel, onOk, cancelLabel, onCancel){
   $("dlgTitle").textContent = title;
@@ -3901,7 +4041,7 @@ function askExecute(){
 function closeDialog(){ $("scrim").classList.remove("show"); }
 
 async function doExecute(jobs, organize){
-  const res = await api("/api/execute",{folder:state.folder, jobs,
+  const res = await work(organize ? "폴더 정리" : "이름 변경", "/api/execute",{folder:state.folder, jobs,
                                         mode:organize?"organize":"rename"});
   if(res.error){ setStatus(res.error, true); return; }
   state.canUndo = res.canUndo; $("btnUndo").disabled = !res.canUndo;
@@ -3915,7 +4055,7 @@ async function doExecute(jobs, organize){
 }
 
 async function doUndo(){
-  const res = await api("/api/undo");
+  const res = await work("실행 취소", "/api/undo");
   if(res.error){ setStatus(res.error, true); return; }
   $("btnUndo").disabled = !res.canUndo;
   await reload();
@@ -4230,8 +4370,7 @@ function askMake(){
 }
 
 async function doMake(plan){
-  setStatus("폴더를 만드는 중…");
-  const res = await api("/api/mkdirs", {folder:state.folder, names:plan.dirs, moves:plan.moves});
+  const res = await work("폴더 만들기", "/api/mkdirs", {folder:state.folder, names:plan.dirs, moves:plan.moves});
   if(res.error){ setStatus(res.error, true); return; }
   $("btnUndo").disabled = !res.canUndo;
   await reload();                      // 목록 갱신 → recompute → renderMake
@@ -4655,7 +4794,7 @@ function askRenameDirs(){
     `${jobs.length}개 이름 바꾸기`, ()=>applyDirRenames(jobs));
 }
 async function applyDirRenames(jobs){
-  const res = await api("/api/rename_dirs", {folder:state.folder, jobs});
+  const res = await work("폴더 이름 변경", "/api/rename_dirs", {folder:state.folder, jobs});
   if(res.error){ setStatus(esc(res.error), true, true); return; }
   state.canUndo = res.canUndo; $("btnUndo").disabled = !res.canUndo;
   // 실패한 폴더는 입력한 새 이름을 남겨 두고, 성공한 폴더는 선택을 새 이름으로 옮긴다
@@ -5155,37 +5294,31 @@ async function runPdfOp(){
   const opName = pdfOpName();
   updatePdfRun();
   setPdfResult("");
-  const t0 = Date.now();
-  const tick = ()=>{
-    const s = Math.round((Date.now()-t0)/1000);
-    setStatus(`${opName} 처리 중… ${s}초` + (s < 60 ? ""
-      : op==="hwp2pdf" || op==="word2pdf" ? " · 한글이나 워드가 확인 창을 띄워 놓았는지 작업 표시줄을 봐 주세요"
-      : " · 너무 오래 걸리면 오른쪽 위 '앱 새로고침'으로 멈출 수 있습니다"));
-  };
-  tick(); const timer = setInterval(tick, 1000);
+  const run = (path, body)=>work(opName, path, body, op==="hwp2pdf" || op==="word2pdf"
+    ? "한글이나 워드가 확인 창을 띄워 놓았는지 작업 표시줄을 봐 주세요" : "");
   let res;
   try{
   if(op==="merge"){
     const ranges = {};
     files.forEach(n=>{ const r=(state.pdfRanges[n]||"").trim(); if(r) ranges[n]=r; });
-    res = await api("/api/merge", {folder:state.folder, files, order:"keep", out:gv("pdfOut",""), ranges});
+    res = await run("/api/merge", {folder:state.folder, files, order:"keep", out:gv("pdfOut",""), ranges});
   }
   else if(op==="split"){
     const del = (gv("pdfDelPages","")||"").trim();
-    if(del) res = await api("/api/pdfdelete", {folder:state.folder, file:files[0], pages:del});
-    else    res = await api("/api/split",     {folder:state.folder, file:files[0], pagesPer:gv("pdfPagesPer","10")});
+    if(del) res = await run("/api/pdfdelete", {folder:state.folder, file:files[0], pages:del});
+    else    res = await run("/api/split",     {folder:state.folder, file:files[0], pagesPer:gv("pdfPagesPer","10")});
   }
-  else if(op==="img2pdf") res = await api("/api/img2pdf", {folder:state.folder, files, order:"keep", out:gv("pdfOut","")});
-  else if(op==="pdf2img") res = await api("/api/pdf2img", {folder:state.folder, files, fmt:gv("pdfImgFmt","jpg"), dpi:gv("pdfImgDpi","150")});
-  else if(op==="img2img") res = await api("/api/img2img", {folder:state.folder, files, fmt:gv("imgFmt","jpg"), dpi:gv("imgDpi","150")});
-  else if(op==="compress")res = await api("/api/compress",{folder:state.folder, files, level:gv("pdfLevel","medium")});
-  else if(op==="excel2pdf")res= await api("/api/excel2pdf",{folder:state.folder, files});
-  else if(op==="hwp2pdf")  res= await api("/api/hwp2pdf",  {folder:state.folder, files});
-  else if(op==="word2pdf") res= await api("/api/word2pdf", {folder:state.folder, files});
-  else if(op==="xlsmerge") res= await api("/api/xlsmerge", {folder:state.folder, files, order:gv("pdfOrder","asc"), out:gv("pdfOut","")});
-  else if(op==="xlsappend")res= await api("/api/xlsappend",{folder:state.folder, files, out:gv("pdfOut",""), skipHeader:($("pdfSkipHeader")?$("pdfSkipHeader").checked:true)});
+  else if(op==="img2pdf") res = await run("/api/img2pdf", {folder:state.folder, files, order:"keep", out:gv("pdfOut","")});
+  else if(op==="pdf2img") res = await run("/api/pdf2img", {folder:state.folder, files, fmt:gv("pdfImgFmt","jpg"), dpi:gv("pdfImgDpi","150")});
+  else if(op==="img2img") res = await run("/api/img2img", {folder:state.folder, files, fmt:gv("imgFmt","jpg"), dpi:gv("imgDpi","150")});
+  else if(op==="compress")res = await run("/api/compress",{folder:state.folder, files, level:gv("pdfLevel","medium")});
+  else if(op==="excel2pdf")res= await run("/api/excel2pdf",{folder:state.folder, files});
+  else if(op==="hwp2pdf")  res= await run("/api/hwp2pdf",  {folder:state.folder, files});
+  else if(op==="word2pdf") res= await run("/api/word2pdf", {folder:state.folder, files});
+  else if(op==="xlsmerge") res= await run("/api/xlsmerge", {folder:state.folder, files, order:gv("pdfOrder","asc"), out:gv("pdfOut","")});
+  else if(op==="xlsappend")res= await run("/api/xlsappend",{folder:state.folder, files, out:gv("pdfOut",""), skipHeader:($("pdfSkipHeader")?$("pdfSkipHeader").checked:true)});
 
-  }finally{ clearInterval(timer); state.busy = false; }
+  }finally{ state.busy = false; }
   if(res.error){ setPdfResult(esc(res.error).replace(/\n/g,"<br>"), "warn"); updatePdfRun(); return; }
   setPdfResult(formatPdfResult(op, res) + ` <button class="gobtn" onclick="openFolder()">탐색기로 열기</button>`, "ok");
   const failed = (res.results || []).filter(r=>r.error).length;
@@ -5304,7 +5437,7 @@ _CONVERTS = {"/api/merge", "/api/split", "/api/pdfdelete", "/api/img2pdf", "/api
 
 
 @contextlib.contextmanager
-def _turn(path):
+def _turn(path, job_id=""):
     """파일을 바꾸는 일과 변환은 한 번에 하나씩만 한다.
 
     예전에는 폴더 선택창·목록 읽기까지 모두 한 줄로 세웠다. 그래서 선택창이 브라우저 뒤에 숨어 있거나
@@ -5319,7 +5452,7 @@ def _turn(path):
         raise RuntimeError(f"앞서 시작한 {name} 작업이 아직 끝나지 않았습니다. 잠시 뒤 다시 해 보세요. "
                            "계속 이러면 오른쪽 위 '앱 새로고침'을 눌러 주세요.")
     try:
-        JOB = {"path": path, "since": time.time()}
+        JOB = {"path": path, "since": time.time(), "id": job_id}
         with (_com_thread() if path in ("/api/hwp2pdf", "/api/word2pdf") else contextlib.nullcontext()):
             yield
     finally:
@@ -5347,6 +5480,10 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path == "/api/hello":   # 중복 실행 감지용 서명
             return self._json({"app": "fileforge", "version": APP_VERSION, "pid": os.getpid()})
+        if self.path.startswith("/api/progress?job="):     # 게이지: 그 화면이 시킨 작업의 진행률만 답한다
+            job = JOB
+            mine = job and job["id"] == self.path.partition("=")[2] and job.get("prog")
+            return self._json({"ratio": mine[0], "text": mine[1]} if mine else {})
         if self.path in ("/", "/index.html"):
             data = PAGE_BYTES
             self.send_response(200)
@@ -5417,7 +5554,7 @@ class Handler(BaseHTTPRequestHandler):
     def _work(self, body):
         """파일을 읽고 바꾸는 요청을 처리한다."""
         try:
-            with _turn(self.path):
+            with _turn(self.path, body.get("job", "")):
                 if self.path == "/api/pick":
                     path = pick_folder_native(body.get("start"))
                     return self._json({"path": path})
